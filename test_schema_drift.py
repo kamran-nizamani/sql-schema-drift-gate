@@ -1,0 +1,116 @@
+from contextlib import closing
+import json
+import sqlite3
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from make_demo import create_fixtures
+from schema_drift import typed
+
+
+class CLITests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="sql-drift-test-")
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.root = Path(cls.tmp.name) / "snapshots with # space"
+        create_fixtures(cls.root)
+        (cls.root / "bad.sqlite3").write_text("not a database")
+        (cls.root / "corrupt.sqlite3").write_bytes(b"SQLite format 3\0" + b"\0" * 1024)
+
+    def run_gate(self, target, report="monthly-revenue", before="before", extra=()):
+        p = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("schema_drift.py")),
+             "--before", str(self.root / f"{before}.sqlite3"),
+             "--after", str(self.root / f"{target}.sqlite3"), "--report", report, *extra],
+            text=True, capture_output=True, timeout=10, check=False,
+        )
+        return p.returncode, json.loads(p.stderr if p.returncode == 2 else p.stdout)
+
+    def test_index_change_is_unchanged(self):
+        rc, out = self.run_gate("index")
+        self.assertEqual((rc, out["status"]), (0, "unchanged"))
+        self.assertEqual((out["changed"], out["missing"], out["new"]), ([], [], []))
+
+    def test_successful_sql_flags_join_fanout(self):
+        rc, out = self.run_gate("fanout")
+        self.assertEqual((rc, out["status"]), (1, "drift"))
+        self.assertEqual(out["changed"], [{
+            "key": [["text", "2026-11"]],
+            "fields": {"revenue_cents": {
+                "before": ["integer", "17000"], "after": ["integer", "29000"],
+            }},
+        }])
+        self.assertEqual((out["new"], out["missing"]), ([], []))
+
+    def test_typed_change_deleted_row_and_new_row_are_separate(self):
+        rc, out = self.run_gate("changed", "orders-by-id")
+        self.assertEqual(rc, 1)
+        self.assertEqual(out["changed"][0]["fields"]["usd_cents"],
+                         {"before": ["integer", "12000"], "after": ["real", 12000.0.hex()]})
+        self.assertEqual(out["missing"][0]["key"], [["integer", "3"]])
+        self.assertEqual(out["new"][0]["key"], [["integer", "4"]])
+
+    def test_duplicate_key_is_not_drift(self):
+        rc, out = self.run_gate("duplicate", "orders-by-id")
+        self.assertEqual((rc, out["code"], out["status"]), (2, "duplicate_key", "error"))
+        self.assertTrue(out["message"].startswith("after:"))
+
+    def test_null_key_is_not_drift(self):
+        rc, out = self.run_gate("null-key", "orders-by-id")
+        self.assertEqual((rc, out["code"]), (2, "null_key"))
+
+    def test_missing_non_sqlite_and_corrupt_are_invalid(self):
+        for target in ("absent", "bad", "corrupt"):
+            with self.subTest(target=target):
+                rc, out = self.run_gate(target)
+                self.assertEqual((rc, out["code"]), (2, "invalid_snapshot"))
+
+    def test_valid_snapshot_missing_view_is_query_failed(self):
+        rc, out = self.run_gate("missing-view")
+        self.assertEqual((rc, out["code"]), (2, "query_failed"))
+
+    def test_snapshot_with_sidecars_is_rejected_without_writing(self):
+        sidecar = self.root / "index.sqlite3-wal"
+        sidecar.write_bytes(b"test sidecar")
+        try:
+            rc, out = self.run_gate("index")
+            self.assertEqual((rc, out["code"]), (2, "snapshot_has_sidecars"))
+            self.assertEqual(sidecar.read_bytes(), b"test sidecar")
+        finally:
+            sidecar.unlink()
+
+    def test_closed_wal_mode_input_rejected_without_creating_sidecars(self):
+        path = self.root / "closed-wal.sqlite3"
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            db.executescript("CREATE TABLE t(a); INSERT INTO t VALUES (1);")
+        source = path.read_bytes()
+        self.assertEqual(source[18:20], b"\x02\x02")
+        for suffix in ("-wal", "-shm"):
+            self.assertFalse(Path(str(path) + suffix).exists())
+        rc, out = self.run_gate("closed-wal")
+        self.assertEqual((rc, out["code"]), (2, "wal_snapshot"))
+        self.assertEqual(path.read_bytes(), source)
+        for suffix in ("-wal", "-shm"):
+            self.assertFalse(Path(str(path) + suffix).exists())
+
+    def test_summary_reports_counts_without_row_data(self):
+        rc, out = self.run_gate("fanout", extra=("--summary",))
+        self.assertEqual((rc, out["status"], out["counts"]),
+                         (1, "drift", {"changed": 1, "missing": 0, "new": 0}))
+        self.assertTrue({"changed", "missing", "new"}.isdisjoint(out))
+        for value in ("17000", "29000", "2026-11"):
+            self.assertNotIn(value, json.dumps(out))
+
+    def test_numeric_and_binary_protocol(self):
+        self.assertEqual(typed(2**63 - 1), ("integer", "9223372036854775807"))
+        self.assertEqual(typed(b"\x00\xff"), ("blob", "00ff"))
+        self.assertEqual(typed(None), ("null", None))
+
+
+if __name__ == "__main__":
+    unittest.main()

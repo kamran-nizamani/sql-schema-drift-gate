@@ -1,0 +1,171 @@
+"""Integration tests against a disposable local-native PostgreSQL cluster."""
+from contextlib import redirect_stdout, redirect_stderr
+from io import StringIO
+import json
+import os
+import re
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from make_demo import CREATE, MIGRATIONS
+from schema_drift import main
+
+
+MODE = os.environ.get("RUN_POSTGRES_TESTS")
+BINARIES = ("initdb", "postgres") if MODE == "standalone" else ("initdb", "pg_ctl", "psql")
+RUN = subprocess.run
+RESULT = re.compile(r'\t 1: json_build_array = "(.*)"\t\(typeid')
+USER = "schema_drift_test"
+PORT = 55432  # Only an isolated Unix socket is opened, never a TCP port.
+SCRIPT = Path(__file__).with_name("schema_drift.py").resolve()
+
+
+@unittest.skipUnless(MODE in {"1", "standalone"},
+                     "set RUN_POSTGRES_TESTS=1 for the socket integration, or standalone for native SQL")
+class PostgreSQLTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not all(shutil.which(tool) for tool in BINARIES):
+            raise RuntimeError(f"Required PostgreSQL executables missing: {BINARIES}")
+        cls.tmp = tempfile.TemporaryDirectory(prefix="schema-drift-pg-")
+        cls.addClassCleanup(cls.tmp.cleanup)
+        root = Path(cls.tmp.name)
+        cls.data = root / "data"
+        cls.socket = root / "sock"
+        cls.socket.mkdir(mode=0o700)
+        cls.checked(["initdb", "-D", str(cls.data), "-U", USER, "-A", "trust",
+                     "--auth-host=reject", "--no-locale", "--encoding=UTF8"])
+        if MODE != "standalone":
+            options = f"-h '' -k {shlex.quote(str(cls.socket))} -p {PORT}"
+            try:
+                cls.checked(["pg_ctl", "-D", str(cls.data), "-l", str(root / "log"),
+                             "-o", options, "-w", "start"])
+            except RuntimeError as exc:
+                log = root / "log"
+                raise RuntimeError(f"{exc}\n{log.read_text() if log.exists() else ''}") from exc
+            cls.addClassCleanup(cls.checked, ["pg_ctl", "-D", str(cls.data), "-w", "-m", "immediate", "stop"])
+        fixtures = {
+            "before": "",
+            "index": MIGRATIONS["index"],
+            "fanout": MIGRATIONS["fanout"],
+            "duplicate": MIGRATIONS["duplicate"],
+            "null_key": MIGRATIONS["null-key"],
+            "numeric": """DROP VIEW reporting_sales;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE numeric(30,2);
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = 9007199254740993.01 WHERE id=1;""",
+            "mutator": """CREATE TABLE public.audit(checks int);
+                INSERT INTO public.audit VALUES (0);
+                CREATE FUNCTION public.bump(cents integer) RETURNS integer LANGUAGE plpgsql VOLATILE
+                AS $$ BEGIN UPDATE public.audit SET checks=checks+1; RETURN cents; END; $$;
+                DROP VIEW reporting_sales;
+                CREATE VIEW reporting_sales AS SELECT month, public.bump(usd_cents) AS usd_cents FROM orders;""",
+        }
+        pg_schema = CREATE.replace("orders(id,", "orders(id integer,").replace("NULL, usd_cents);", "NULL, usd_cents integer);")
+        for name, migration in fixtures.items():
+            cls.psql("postgres", f'CREATE DATABASE "{name}"')
+            cls.psql(name, pg_schema + migration)
+
+    @staticmethod
+    def checked(args):
+        result = subprocess.run(args, capture_output=True, text=True, timeout=50, check=False)
+        if result.returncode != 0:
+            raise RuntimeError(f"{args[0]} returned {result.returncode}: {result.stderr}")
+        return result.stdout.strip()
+
+    @classmethod
+    def psql(cls, db, sql):
+        if MODE == "standalone":
+            result = cls.standalone(db, " ".join(sql.splitlines()))
+            if result.returncode or re.search(r"\b(?:ERROR|FATAL|PANIC):", result.stderr):
+                raise RuntimeError(f"Standalone fixture query failed: {result.stderr}")
+            cell = re.search(r'\t 1: checks = "(.*?)"\t', result.stdout)
+            return cell.group(1) if cell else result.stdout
+        return cls.checked(["psql", "-X", "-qAtw", "-h", str(cls.socket), "-p", str(PORT), "-U", USER,
+                            "-d", db, "-v", "ON_ERROR_STOP=1", "-c", sql])
+
+    @classmethod
+    def standalone(cls, db, query):
+        # Official single-user mode is test-only, using a new fixture cluster.
+        return RUN(["postgres", "--single", "-D", str(cls.data), db],
+                   input=query + "\n", capture_output=True, text=True, timeout=20, check=False)
+
+    def fake_transport(self, args, **kwargs):
+        # Substitute only psql's socket transport; run the exact emitted SQL natively.
+        self.assertEqual(args[args.index("-h") + 1], str(self.socket))
+        self.assertIn("-w", args)
+        self.assertIn("-X", args)
+        self.assertNotIn("PGHOSTADDR", kwargs["env"])
+        self.assertNotIn("PGSERVICE", kwargs["env"])
+        self.assertNotIn("PGPASSWORD", kwargs["env"])
+        result = self.standalone(args[args.index("-d") + 1], kwargs["input"])
+        if result.returncode or re.search(r"\b(?:ERROR|FATAL|PANIC):", result.stderr):
+            return subprocess.CompletedProcess(args, 1, "", result.stderr)
+        rows = RESULT.findall(result.stdout)
+        return subprocess.CompletedProcess(args, 0, "\n".join(rows) + ("\n" if rows else ""), "")
+
+    def gate(self, after, report="monthly-revenue", socket=None):
+        args = ["--before", "before", "--after", after, "--report", report, "--pg-socket",
+                str(self.socket if socket is None else socket), "--pg-port", str(PORT), "--pg-user", USER]
+        if MODE == "standalone":
+            out, err = StringIO(), StringIO()
+            with (patch("schema_drift.which", return_value="psql"),
+                  patch("schema_drift.Path.is_socket", return_value=True),
+                  patch("schema_drift.subprocess.run", side_effect=self.fake_transport),
+                  redirect_stdout(out), redirect_stderr(err)):
+                rc = main(args)
+            return rc, json.loads(err.getvalue() if rc == 2 else out.getvalue())
+        result = RUN([sys.executable, str(SCRIPT), *args], text=True, capture_output=True, timeout=20, check=False)
+        return result.returncode, json.loads(result.stderr if result.returncode == 2 else result.stdout)
+
+    def test_index_preserves_result(self):
+        rc, out = self.gate("index")
+        self.assertEqual((rc, out["status"], out["changed"]), (0, "unchanged", []))
+
+    def test_fanout_drifts_with_same_key(self):
+        rc, out = self.gate("fanout")
+        self.assertEqual((rc, out["status"]), (1, "drift"))
+        self.assertEqual(out["changed"], [{
+            "key": [["pg:text", "2026-11"]],
+            "fields": {"revenue_cents": {"before": ["pg:bigint", "17000"], "after": ["pg:bigint", "29000"]}},
+        }])
+
+    def test_numeric_exact_beyond_js_safe_integer(self):
+        rc, out = self.gate("numeric", "orders-by-id")
+        self.assertEqual(rc, 1)
+        self.assertEqual(out["changed"][0]["fields"]["usd_cents"], {
+            "before": ["pg:integer", "12000"], "after": ["pg:numeric", "9007199254740993.01"],
+        })
+
+    def test_valid_socket_cannot_be_combined_with_tcp_host(self):
+        for target, socket in (
+            ("index", f"{self.socket},localhost"),
+            ("postgresql://localhost/index", self.socket),
+            ("host=localhost dbname=index", self.socket),
+            ("index", "localhost"),
+            ("before", self.socket),
+        ):
+            with self.subTest(target=target, socket=socket):
+                rc, out = self.gate(target, socket=socket)
+                self.assertEqual((rc, out["code"]), (2, "invalid_pg_locator"))
+
+    def test_bad_keys_are_errors(self):
+        for target, code in (("duplicate", "duplicate_key"), ("null_key", "null_key")):
+            with self.subTest(target=target):
+                rc, out = self.gate(target, "orders-by-id")
+                self.assertEqual((rc, out["code"]), (2, code))
+
+    def test_report_transaction_blocks_write_even_through_view(self):
+        rc, out = self.gate("mutator")
+        self.assertEqual((rc, out["code"]), (2, "query_failed"))
+        self.assertEqual(self.psql("mutator", "TABLE public.audit"), "0")
+
+
+if __name__ == "__main__":
+    unittest.main()

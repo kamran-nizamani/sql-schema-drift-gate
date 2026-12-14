@@ -1,2 +1,49 @@
-# sql-schema-drift-gate
-Detect changes in analytics results after a schema migration.
+# SQL Schema Drift Gate
+
+A local CLI for catching **changes in report answers** after a database migration, even when the SQL still runs successfully. The first demo catches a join that silently double-counts one order. This isn't a general schema diff or a production database monitor.
+
+## Run the SQLite demo
+
+Python 3.10+; no Python packages to install.
+
+```sh
+python make_demo.py demo-snapshots
+python schema_drift.py --before demo-snapshots/before.sqlite3 --after demo-snapshots/index.sqlite3 --report monthly-revenue
+python schema_drift.py --before demo-snapshots/before.sqlite3 --after demo-snapshots/fanout.sqlite3 --report monthly-revenue
+python schema_drift.py --before demo-snapshots/before.sqlite3 --after demo-snapshots/fanout.sqlite3 --report monthly-revenue --summary
+python -m unittest -v
+```
+
+- Exit **0**: report rows unchanged, e.g. adding an index.
+- Exit **1**: a keyed row was added, removed or changed. In the demo, November changes **17,000 → 29,000 cents**; December is unchanged. Try the `orders-by-id` report with the generated `changed.sqlite3` fixture to see all three categories.
+- Exit **2**: the gate couldn't verify the result, e.g. a missing view, invalid snapshot, duplicate/null key or resource limit. Treat this as a failed gate, not as proof that results match.
+
+By default, stdout contains full typed result differences. Use `--summary` for success and drift output containing only counts rather than row keys and values. Errors are JSON on stderr. Result schema version is 1; summary output replaces the three detail arrays with a `counts` object.
+
+## PostgreSQL: local development only
+
+For **two trusted, isolated fixture databases** in the same local cluster, use a trusted `psql` on PATH. Provide a single absolute Unix socket directory and a local role with read access to the report tables/views. The app never accepts a TCP host, remote URI, DSN, password or arbitrary SQL. It disables interactive password prompts and does not inherit libpq connection environment variables. Before using it normally, run the actual socket integration test below on your machine.
+
+```sh
+python schema_drift.py --pg-socket /path/to/local/socket --pg-port 5432 --pg-user report_reader --before stage_before --after stage_after --report monthly-revenue --summary
+RUN_POSTGRES_TESTS=1 python -m unittest -v
+RUN_POSTGRES_TESTS=standalone python -m unittest -v
+```
+
+The socket integration needs standard Unix PostgreSQL binaries `initdb`, `pg_ctl` and `psql` on PATH, run under a normal non-root account. It creates and removes its own fixture cluster and does not listen on TCP. The standalone mode needs `initdb` and `postgres` and runs the exact report SQL in a native engine; the socket, psql transport and its framing are simulated in that mode. See [verification](VERIFICATION.md) for what actually ran.
+
+Both modes expect the demo schema or equivalent trusted tables: `orders(id, month, usd_cents)` and `reporting_sales(month, usd_cents)`. Keep the before/after fixtures static and derived from the same source data. Read-only transactions are individual to each DB; they do not create a cross-database atomic snapshot. The test fixtures are synthetic, not production measurements.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[Named report + two trusted snapshots] --> B[Read-only SQLite or local PostgreSQL]
+    B --> C[Typed row and key validation]
+    C --> D[Compare changed, new, missing]
+    D --> E[JSON detail or summary + exit code]
+```
+
+SQLite snapshots must be closed, stable and in rollback-journal format without sidecars; WAL-mode headers are rejected even when the sidecars are absent. Export a standalone copy before passing it to the tool; never hand it a live DB or delete its journals. See [SQLite's URI options](https://sqlite.org/uri.html) and [SQLite database file format](https://sqlite.org/fileformat2.html). PostgreSQL uses [read-only repeatable-read transactions](https://www.postgresql.org/docs/17/sql-set-transaction.html), a statement timeout and a 10,000-row ceiling. It preserves numeric precision using PostgreSQL type tags and text rather than parsing values as JavaScript-style numbers. The SQLite path also enforces a row ceiling and uses an elapsed-time progress handler.
+
+The CLI is not intended to open attacker-controlled database files or run untrusted schema objects. The thresholds are not hard byte or memory limits. Type tags differ between database engines; comparisons are only within one engine. Report diffs can include sensitive data, so use synthetic inputs in demonstrations and keep ordinary detailed output private. No cross-engine equality, performance benchmark, deployment, cloud database, migration diagnosis or comprehensive security review is claimed.
