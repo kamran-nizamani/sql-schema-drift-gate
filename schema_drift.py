@@ -50,15 +50,21 @@ def typed(value):
     raise TypeError(f"Unexpected SQL result type: {type(value).__name__}")
 
 
-def collect_records(rows, columns, key_columns, side, encode=typed):
+def collect_records(rows, columns, key_columns, side, encode=typed, *, max_result_bytes=None):
     if not columns or len(columns) != len(set(columns)) or not set(key_columns) <= set(columns):
         raise GateError("invalid_columns", f"{side}: invalid report columns")
     indexes = tuple(columns.index(c) for c in key_columns)
     records = {}
+    result_bytes = 0
     for n, raw_row in enumerate(rows, 1):
         if n > MAX_ROWS:
             raise GateError("result_limit", f"{side}: exceeded {MAX_ROWS} rows")
         row = tuple(map(encode, raw_row))
+        if max_result_bytes is not None:
+            # Count escaped JSON bytes, not merely the raw SQLite column sizes.
+            result_bytes += len(json.dumps(row, ensure_ascii=True).encode("ascii"))
+            if result_bytes > max_result_bytes:
+                raise GateError("result_byte_limit", f"{side}: report exceeds size limit")
         key = tuple(row[i] for i in indexes)
         if any(part[0] == "null" for part in key):
             raise GateError("null_key", f"{side}: report has a null key")
@@ -68,7 +74,7 @@ def collect_records(rows, columns, key_columns, side, encode=typed):
     return columns, records
 
 
-def read_snapshot(path, report, side):
+def read_snapshot(path, report, side, *, max_value_bytes=None, max_result_bytes=None):
     sql, key_columns = REPORTS[report]
     try:
         resolved = Path(path).resolve(strict=True)
@@ -87,12 +93,14 @@ def read_snapshot(path, report, side):
             raise GateError("invalid_snapshot", f"{side}: invalid SQLite file format version")
         deadline = time.monotonic() + TIMEOUT_SECONDS
         with closing(sqlite3.connect(resolved.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1)) as db:
+            if max_value_bytes is not None:
+                db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, max_value_bytes)
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA trusted_schema=OFF")
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             cur = db.execute(sql)
             columns = tuple(i[0] for i in cur.description)
-            return collect_records(cur, columns, key_columns, side)
+            return collect_records(cur, columns, key_columns, side, max_result_bytes=max_result_bytes)
     except OSError as exc:
         raise GateError("invalid_snapshot", f"{side}: {exc}") from exc
     except sqlite3.DatabaseError as exc:
@@ -101,6 +109,8 @@ def read_snapshot(path, report, side):
             sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_CANTOPEN,
         }:
             code = "invalid_snapshot"
+        elif number == sqlite3.SQLITE_TOOBIG and max_value_bytes is not None:
+            code = "result_byte_limit"
         elif number == sqlite3.SQLITE_INTERRUPT:
             code = "query_timeout"
         else:

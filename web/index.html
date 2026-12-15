@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SQL Schema Drift Gate</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<main>
+<p class="eyebrow">LOCAL SQLite REPORT CHECK</p>
+<h1>SQL Schema Drift Gate</h1>
+<p class="intro">Compare report answers before and after a migration, even when both queries still run.</p>
+<section class="panel" aria-labelledby="inputs">
+<h2 id="inputs">1. Choose two snapshots</h2>
+<form id="compare" aria-describedby="requirements">
+  <div class="pair">
+    <label>Before snapshot <input id="before" type="file" accept=".sqlite3,.sqlite,.db" required></label>
+    <label>After snapshot <input id="after" type="file" accept=".sqlite3,.sqlite,.db" required></label>
+  </div>
+  <p id="requirements" class="muted">Trusted, closed SQLite files only. Use standalone rollback-journal copies (not live or WAL databases), up to 4 MiB each.</p>
+  <label for="report">Report</label>
+  <select id="report">
+    <option value="monthly-revenue">Monthly revenue</option>
+    <option value="orders-by-id">Orders by ID</option>
+  </select>
+  <p id="schema" class="muted"></p>
+  <button type="submit" id="run">Compare snapshots</button>
+</form>
+</section>
+<section class="panel" aria-labelledby="results">
+<h2 id="results">2. Inspect the report</h2>
+<p id="status" role="status" aria-atomic="true">No comparison run yet.</p>
+<div id="details" hidden>
+  <dl class="counts">
+    <div><dt>Changed</dt><dd id="changed">0</dd></div>
+    <div><dt>Missing</dt><dd id="missing">0</dd></div>
+    <div><dt>New</dt><dd id="new">0</dd></div>
+  </dl>
+  <div id="differences"></div>
+  <button type="button" id="download">Download detailed JSON</button>
+</div>
+</section>
+<footer>No cloud upload · No changes to your files · PostgreSQL is CLI-only</footer>
+</main>
+</body>
+</html>
