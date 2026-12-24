@@ -1,6 +1,7 @@
 from contextlib import closing
 import json
 import sqlite3
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -34,6 +35,33 @@ class CLITests(unittest.TestCase):
         rc, out = self.run_gate("index")
         self.assertEqual((rc, out["status"]), (0, "unchanged"))
         self.assertEqual((out["changed"], out["missing"], out["new"]), ([], [], []))
+
+    def test_same_file_is_not_a_valid_comparison(self):
+        rc, out = self.run_gate("before", extra=("--summary",))
+        self.assertEqual((rc, out["status"], out["code"]),
+                         (2, "error", "same_snapshot"))
+
+    def test_same_file_aliases_are_not_a_valid_comparison(self):
+        original = self.root / "before.sqlite3"
+        symlink = self.root / "same-symlink.sqlite3"
+        hardlink = self.root / "same-hardlink.sqlite3"
+        for alias, link in ((symlink, symlink.symlink_to), (hardlink, hardlink.hardlink_to)):
+            with self.subTest(alias=alias.name):
+                try:
+                    link(original)
+                except (OSError, NotImplementedError):
+                    self.skipTest("Filesystem does not permit this link type")
+                try:
+                    rc, out = self.run_gate(alias.stem, extra=("--summary",))
+                    self.assertEqual((rc, out["status"], out["code"]),
+                                     (2, "error", "same_snapshot"))
+                finally:
+                    alias.unlink()
+
+    def test_distinct_identical_copy_is_valid(self):
+        shutil.copyfile(self.root / "before.sqlite3", self.root / "identical-copy.sqlite3")
+        rc, out = self.run_gate("identical-copy")
+        self.assertEqual((rc, out["status"]), (0, "unchanged"))
 
     def test_successful_sql_flags_join_fanout(self):
         rc, out = self.run_gate("fanout")

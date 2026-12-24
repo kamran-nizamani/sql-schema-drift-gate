@@ -181,6 +181,16 @@ def pg_reader(socket_dir, port, user):
 
 
 def compare(before, after, report, reader=read_snapshot):
+    if reader is read_snapshot:
+        # A typo or alias must not turn a migration comparison into a self-check.
+        # samefile checks file identity, including hardlinks and symlinks.
+        try:
+            same_snapshot = Path(before).samefile(after)
+        except OSError:
+            # Preserve the normal side-specific invalid snapshot diagnostics.
+            same_snapshot = False
+        if same_snapshot:
+            raise GateError("same_snapshot", "Provide two distinct SQLite snapshot files")
     columns, left = reader(before, report, "before")
     columns_after, right = reader(after, report, "after")
     if columns != columns_after:
