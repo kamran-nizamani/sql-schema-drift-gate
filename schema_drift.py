@@ -96,16 +96,29 @@ def read_snapshot(path, report, side):
     except OSError as exc:
         raise GateError("invalid_snapshot", f"{side}: {exc}") from exc
     except sqlite3.DatabaseError as exc:
-        number = getattr(exc, "sqlite_errorcode", None)
-        if number is not None and (number & 255) in {
-            sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_CANTOPEN,
-        }:
-            code = "invalid_snapshot"
-        elif number == sqlite3.SQLITE_INTERRUPT:
-            code = "query_timeout"
-        else:
-            code = "query_failed"
-        raise GateError(code, f"{side}: {exc}") from exc
+        raise GateError(sqlite_error_kind(exc), f"{side}: {exc}") from exc
+
+
+def sqlite_error_kind(exc):
+    # Python 3.10 lacks the SQLite exception result-code attributes and
+    # several result-code constants introduced in Python 3.11.
+    number = getattr(exc, "sqlite_errorcode", None)
+    if number is not None:
+        primary = number & 255  # Extended SQLite codes retain the primary low byte.
+        if primary in {sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_CANTOPEN}:
+            return "invalid_snapshot"
+        if primary == sqlite3.SQLITE_INTERRUPT:
+            return "query_timeout"
+    else:
+        # Older Python exposes only SQLite's error string. Match known exact
+        # SQLite messages; unfamiliar errors still fail the gate.
+        message = str(exc)
+        if message in {"file is not a database", "database disk image is malformed",
+                       "unable to open database file"}:
+            return "invalid_snapshot"
+        if message == "interrupted":
+            return "query_timeout"
+    return "query_failed"
 
 
 def pg_reader(socket_dir, port, user):

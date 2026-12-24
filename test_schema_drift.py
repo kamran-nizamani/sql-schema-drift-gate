@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from make_demo import create_fixtures
-from schema_drift import typed
+from schema_drift import sqlite_error_kind, typed
 
 
 class CLITests(unittest.TestCase):
@@ -21,6 +21,10 @@ class CLITests(unittest.TestCase):
         create_fixtures(cls.root)
         (cls.root / "bad.sqlite3").write_text("not a database")
         (cls.root / "corrupt.sqlite3").write_bytes(b"SQLite format 3\0" + b"\0" * 1024)
+        # Pass the initial header check so SQLite itself detects the corruption.
+        (cls.root / "malformed.sqlite3").write_bytes(
+            b"SQLite format 3\0" + b"\x10\x00\x01\x01" + b"\0" * 4076
+        )
 
     def run_gate(self, target, report="monthly-revenue", before="before", extra=()):
         p = subprocess.run(
@@ -92,7 +96,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual((rc, out["code"]), (2, "null_key"))
 
     def test_missing_non_sqlite_and_corrupt_are_invalid(self):
-        for target in ("absent", "bad", "corrupt"):
+        for target in ("absent", "bad", "corrupt", "malformed"):
             with self.subTest(target=target):
                 rc, out = self.run_gate(target)
                 self.assertEqual((rc, out["code"]), (2, "invalid_snapshot"))
@@ -133,6 +137,19 @@ class CLITests(unittest.TestCase):
         self.assertTrue({"changed", "missing", "new"}.isdisjoint(out))
         for value in ("17000", "29000", "2026-11"):
             self.assertNotIn(value, json.dumps(out))
+
+    def test_legacy_sqlite_error_without_code(self):
+        for message, expected in (
+            ("file is not a database", "invalid_snapshot"),
+            ("database disk image is malformed", "invalid_snapshot"),
+            ("unable to open database file", "invalid_snapshot"),
+            ("interrupted", "query_timeout"),
+            ("no such table: reporting_sales", "query_failed"),
+        ):
+            with self.subTest(message=message):
+                error = sqlite3.DatabaseError(message)
+                self.assertIsNone(getattr(error, "sqlite_errorcode", None))
+                self.assertEqual(sqlite_error_kind(error), expected)
 
     def test_numeric_and_binary_protocol(self):
         self.assertEqual(typed(2**63 - 1), ("integer", "9223372036854775807"))
