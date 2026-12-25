@@ -71,7 +71,13 @@ def collect_records(rows, columns, key_columns, side, encode=typed):
 def read_snapshot(path, report, side):
     sql, key_columns = REPORTS[report]
     try:
-        resolved = Path(path).resolve(strict=True)
+        try:
+            resolved = Path(path).resolve(strict=True)
+        except RuntimeError as exc:
+            # Python 3.10–3.12 report symbolic-link loops as RuntimeError;
+            # newer versions raise OSError, handled by the outer branch.
+            # A path-resolution failure is not report drift.
+            raise GateError("invalid_snapshot", f"{side}: cannot resolve snapshot path") from exc
         if not resolved.is_file():
             raise GateError("invalid_snapshot", f"{side}: expected a regular file")
         if any(resolved.with_name(resolved.name + suffix).exists()

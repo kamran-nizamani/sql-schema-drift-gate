@@ -26,13 +26,16 @@ class CLITests(unittest.TestCase):
             b"SQLite format 3\0" + b"\x10\x00\x01\x01" + b"\0" * 4076
         )
 
-    def run_gate(self, target, report="monthly-revenue", before="before", extra=()):
-        p = subprocess.run(
+    def gate_process(self, target, report="monthly-revenue", before="before", extra=()):
+        return subprocess.run(
             [sys.executable, str(Path(__file__).with_name("schema_drift.py")),
              "--before", str(self.root / f"{before}.sqlite3"),
              "--after", str(self.root / f"{target}.sqlite3"), "--report", report, *extra],
             text=True, capture_output=True, timeout=10, check=False,
         )
+
+    def run_gate(self, target, report="monthly-revenue", before="before", extra=()):
+        p = self.gate_process(target, report, before, extra)
         return p.returncode, json.loads(p.stderr if p.returncode == 2 else p.stdout)
 
     def test_index_change_is_unchanged(self):
@@ -66,6 +69,49 @@ class CLITests(unittest.TestCase):
         shutil.copyfile(self.root / "before.sqlite3", self.root / "identical-copy.sqlite3")
         rc, out = self.run_gate("identical-copy")
         self.assertEqual((rc, out["status"]), (0, "unchanged"))
+
+    def test_cyclic_or_dangling_snapshot_paths_are_structured_errors(self):
+        links = {
+            "self-loop": "self-loop.sqlite3",
+            "cycle-a": "cycle-b.sqlite3",
+            "cycle-b": "cycle-a.sqlite3",
+            "dangling": "absent.sqlite3",
+        }
+        created = []
+        try:
+            for name, target in links.items():
+                path = self.root / f"{name}.sqlite3"
+                try:
+                    path.symlink_to(target)
+                except (OSError, NotImplementedError):
+                    self.skipTest("Filesystem does not permit symlink creation")
+                created.append(path)
+            for name in links:
+                for side in ("before", "after"):
+                    with self.subTest(link=name, side=side):
+                        before = name if side == "before" else "before"
+                        after = name if side == "after" else "index"
+                        p = self.gate_process(after, before=before, extra=("--summary",))
+                        self.assertEqual(p.returncode, 2, p.stderr)
+                        self.assertEqual(p.stdout, "")
+                        out = json.loads(p.stderr)
+                        self.assertEqual((out["status"], out["code"]), ("error", "invalid_snapshot"))
+                        self.assertTrue(out["message"].startswith(f"{side}:"))
+        finally:
+            for path in created:
+                path.unlink()
+
+    def test_symlink_to_distinct_snapshot_remains_valid(self):
+        alias = self.root / "index-alias.sqlite3"
+        try:
+            alias.symlink_to("index.sqlite3")
+        except (OSError, NotImplementedError):
+            self.skipTest("Filesystem does not permit symlink creation")
+        try:
+            rc, out = self.run_gate(alias.stem)
+            self.assertEqual((rc, out["status"]), (0, "unchanged"))
+        finally:
+            alias.unlink()
 
     def test_successful_sql_flags_join_fanout(self):
         rc, out = self.run_gate("fanout")
