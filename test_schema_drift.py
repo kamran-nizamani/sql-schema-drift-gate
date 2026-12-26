@@ -184,6 +184,41 @@ class CLITests(unittest.TestCase):
         for value in ("17000", "29000", "2026-11"):
             self.assertNotIn(value, json.dumps(out))
 
+    def test_summary_redacts_sqlite_decode_error_row_text(self):
+        # SQLite's built-in error includes the malformed TEXT value. Use a
+        # synthetic marker, never sensitive data, to exercise the actual CLI.
+        path = self.root / "invalid-text.sqlite3"
+        shutil.copyfile(self.root / "before.sqlite3", path)
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("UPDATE orders SET month = CAST(? AS TEXT) WHERE id = 1",
+                       (b"SYNTHETIC_PRIVATE_MARKER\xff",))
+            db.commit()
+        for side in ("before", "after"):
+            with self.subTest(side=side):
+                before = "invalid-text" if side == "before" else "before"
+                after = "invalid-text" if side == "after" else "index"
+                p = self.gate_process(after, "orders-by-id", before, ("--summary",))
+                self.assertEqual(p.returncode, 2)
+                self.assertEqual(p.stdout, "")
+                result = json.loads(p.stderr)
+                self.assertEqual((result["status"], result["code"]), ("error", "query_failed"))
+                self.assertTrue(result["message"].startswith(f"{side}:"))
+                self.assertNotIn("SYNTHETIC_PRIVATE_MARKER", p.stderr)
+        # Detailed mode can retain diagnostic context for private troubleshooting.
+        p = self.gate_process("invalid-text", "orders-by-id")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("decode", json.loads(p.stderr)["message"].lower())
+
+    def test_summary_redacts_filesystem_paths_from_snapshot_errors(self):
+        path = self.root / "SYNTHETIC_PRIVATE_PATH.sqlite3"
+        p = self.gate_process(path.stem, extra=("--summary",))
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.stdout, "")
+        result = json.loads(p.stderr)
+        self.assertEqual((result["status"], result["code"]), ("error", "invalid_snapshot"))
+        self.assertTrue(result["message"].startswith("after:"))
+        self.assertNotIn("SYNTHETIC_PRIVATE_PATH", p.stderr)
+
     def test_legacy_sqlite_error_without_code(self):
         for message, expected in (
             ("file is not a database", "invalid_snapshot"),

@@ -30,9 +30,10 @@ SQLITE_SIGNATURE = b"SQLite format 3\0"
 
 
 class GateError(ValueError):
-    def __init__(self, code, message):
+    def __init__(self, code, message, *, summary_message=None):
         super().__init__(message)
         self.code = code
+        self.summary_message = message if summary_message is None else summary_message
 
 
 def typed(value):
@@ -100,9 +101,20 @@ def read_snapshot(path, report, side):
             columns = tuple(i[0] for i in cur.description)
             return collect_records(cur, columns, key_columns, side)
     except OSError as exc:
-        raise GateError("invalid_snapshot", f"{side}: {exc}") from exc
+        # OS errors can include an absolute snapshot path.
+        raise GateError("invalid_snapshot", f"{side}: {exc}",
+                        summary_message=f"{side}: cannot access the SQLite snapshot") from exc
     except sqlite3.DatabaseError as exc:
-        raise GateError(sqlite_error_kind(exc), f"{side}: {exc}") from exc
+        code = sqlite_error_kind(exc)
+        # SQLite errors can include source row text (e.g. invalid UTF-8).
+        # Keep exact diagnostics for private detailed mode only.
+        safe_detail = {
+            "invalid_snapshot": "invalid or inaccessible SQLite snapshot",
+            "query_timeout": "SQLite report query exceeded the time limit",
+            "query_failed": "SQLite report query failed; check the report schema and data",
+        }[code]
+        raise GateError(code, f"{side}: {exc}",
+                        summary_message=f"{side}: {safe_detail}") from exc
 
 
 def sqlite_error_kind(exc):
@@ -267,7 +279,8 @@ def main(argv=None):
             reader = pg_reader(ns.pg_socket, 5432 if ns.pg_port is None else ns.pg_port, ns.pg_user)
         result = compare(ns.before, ns.after, ns.report, reader)
     except GateError as exc:
-        print(json.dumps({"status": "error", "code": exc.code, "message": str(exc)}),
+        print(json.dumps({"status": "error", "code": exc.code,
+                          "message": exc.summary_message if ns.summary else str(exc)}),
               file=sys.stderr)
         return 2
     if ns.summary:
