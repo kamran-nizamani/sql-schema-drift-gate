@@ -27,6 +27,9 @@ MAX_ROWS = 10_000
 TIMEOUT_SECONDS = 10
 DB_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,62}")
 SQLITE_SIGNATURE = b"SQLite format 3\0"
+# Built-in PostgreSQL types that can carry special numeric values.
+PG_SPECIAL_NUMERIC_TYPES = frozenset({"pg:numeric", "pg:real", "pg:double precision"})
+REQUIRED_REPORT_VALUES = {"monthly-revenue": ("revenue_cents",)}
 
 
 class GateError(ValueError):
@@ -51,8 +54,9 @@ def typed(value):
     raise TypeError(f"Unexpected SQL result type: {type(value).__name__}")
 
 
-def collect_records(rows, columns, key_columns, side, encode=typed):
-    if not columns or len(columns) != len(set(columns)) or not set(key_columns) <= set(columns):
+def collect_records(rows, columns, key_columns, side, encode=typed, *, required_values=()):
+    if (not columns or len(columns) != len(set(columns))
+            or not (set(key_columns) | set(required_values)) <= set(columns)):
         raise GateError("invalid_columns", f"{side}: invalid report columns")
     indexes = tuple(columns.index(c) for c in key_columns)
     records = {}
@@ -63,6 +67,17 @@ def collect_records(rows, columns, key_columns, side, encode=typed):
         key = tuple(row[i] for i in indexes)
         if any(part[0] == "null" for part in key):
             raise GateError("null_key", f"{side}: report has a null key")
+        for column, (kind, value) in zip(columns, row):
+            # SQLite SUM can turn different finite inputs into equal infinities.
+            # PostgreSQL's tagged built-in numeric values can be special too.
+            # Ordinary text such as a product named "Infinity" is not numeric.
+            if ((kind == "real" and value in {"inf", "-inf", "nan"})
+                    or (kind in PG_SPECIAL_NUMERIC_TYPES and value in {"Infinity", "-Infinity", "NaN"})):
+                raise GateError("nonfinite_result", f"{side}: report contains a non-finite numeric value")
+            # SQLite can return NULL for opposite infinities. A monthly
+            # monetary total is not verifiable when NULL, whatever the cause.
+            if column in required_values and kind == "null":
+                raise GateError("indeterminate_total", f"{side}: report contains a null monetary total")
         if key in records:
             raise GateError("duplicate_key", f"{side}: duplicate report key")
         records[key] = row
@@ -99,7 +114,8 @@ def read_snapshot(path, report, side):
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             cur = db.execute(sql)
             columns = tuple(i[0] for i in cur.description)
-            return collect_records(cur, columns, key_columns, side)
+            return collect_records(cur, columns, key_columns, side,
+                                   required_values=REQUIRED_REPORT_VALUES.get(report, ()))
     except OSError as exc:
         # OS errors can include an absolute snapshot path.
         raise GateError("invalid_snapshot", f"{side}: {exc}",
@@ -203,7 +219,8 @@ def pg_reader(socket_dir, port, user):
                 yield row
 
         try:
-            return collect_records(decoded_rows(), columns, key_columns, side, encode=lambda value: value)
+            return collect_records(decoded_rows(), columns, key_columns, side, encode=lambda value: value,
+                                   required_values=REQUIRED_REPORT_VALUES.get(report, ()))
         except GateError:
             raise
         except ValueError as exc:
