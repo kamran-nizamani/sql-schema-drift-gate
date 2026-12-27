@@ -16,9 +16,13 @@ python -m unittest -v
 
 - Exit **0**: report rows unchanged, e.g. adding an index.
 - Exit **1**: a keyed row was added, removed or changed. In the demo, November changes **17,000 → 29,000 cents**; December is unchanged. Try the `orders-by-id` report with the generated `changed.sqlite3` fixture to see all three categories.
-- Exit **2**: the gate couldn't verify the result, e.g. a missing view, invalid snapshot, duplicate/null key or resource limit. Treat this as a failed gate, not as proof that results match.
+- Exit **2**: the gate couldn't verify the result, e.g. a missing view, invalid snapshot, duplicate/null key, indeterminate total, non-finite numeric output or resource limit. Treat this as a failed gate, not as proof that results match.
 
 By default, stdout contains full typed result differences. Use `--summary` for success and drift output containing only counts rather than row keys and values. Errors are JSON on stderr. In summary mode, underlying SQLite and filesystem exception text is replaced with a side-specific diagnostic and error code, since raw errors can include row values or snapshot paths. Use detailed mode privately for troubleshooting. Result schema version is 1; summary output replaces the three detail arrays with a `counts` object.
+
+### Numeric result guard
+
+A successful SQL query does not guarantee that its result is meaningful. Even distinct finite floating-point inputs can overflow to the same infinity in [SQLite SUM](https://www.sqlite.org/lang_aggfunc.html). The gate rejects observed non-finite SQLite real values and PostgreSQL built-in numeric/real/double-precision special values ([PostgreSQL numeric types](https://www.postgresql.org/docs/current/datatype-numeric.html)) with exit 2, `nonfinite_result`; it does not treat such equality as verified. It also rejects a returned NULL monthly revenue total (`indeterminate_total`), since that could be an all-null group or an indeterminate sum. Missing groups and ordinary nullable order detail fields retain their existing meanings. The check applies to returned report rows, not all underlying column values or arbitrary PostgreSQL domain types. It does not validate numerical accuracy or convert text into numbers. These new diagnostics contain no row data in either output mode.
 
 ## PostgreSQL: local development only
 
