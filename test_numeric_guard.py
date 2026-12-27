@@ -1,0 +1,93 @@
+"""Regression coverage for indeterminate and non-finite report results."""
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from schema_drift import GateError, pg_reader
+
+SCRIPT = Path(__file__).with_name("schema_drift.py")
+class SQLiteNumericTests(unittest.TestCase):
+    def gate(self, left, right, report="monthly-revenue", summary=False):
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [Path(folder) / name for name in ("before.sqlite3", "after.sqlite3")]
+            for path, rows in zip(paths, (left, right)):
+                with closing(sqlite3.connect(path)) as db:
+                    db.executescript("CREATE TABLE orders(id INTEGER, month TEXT, usd_cents); "
+                                     "CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;")
+                    db.executemany("INSERT INTO orders VALUES (?,?,?)", [(i, "2026-12", x) for i,x in enumerate(rows,1)])
+                    db.commit()
+            original = [p.read_bytes() for p in paths]
+            r = subprocess.run([sys.executable, str(SCRIPT), "--before", str(paths[0]), "--after", str(paths[1]),
+                                "--report", report, *(["--summary"] if summary else [])],
+                               capture_output=True, text=True, timeout=10)
+            self.assertEqual([p.read_bytes() for p in paths], original)
+            return r
+
+    def assert_gate_error(self, r, code, side):
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "")
+        out = json.loads(r.stderr)
+        self.assertEqual(out["code"], code)
+        self.assertTrue(out["message"].startswith(side + ":"))
+
+    def test_distinct_overflowed_totals_cannot_false_pass(self):
+        # IEEE floating SUMs overflow to the same infinity despite different inputs.
+        for sign in (1,-1):
+            with self.subTest(sign=sign):
+                r = self.gate([sign*1e308, sign*1e308], [sign*1e308, sign*1.7e308], summary=True)
+                self.assert_gate_error(r, "nonfinite_result", "before")
+
+    def test_explicit_infinity_in_after_row_is_not_a_comparable_value(self):
+        r = self.gate([42.0], [float("inf")], report="orders-by-id", summary=True)
+        self.assert_gate_error(r, "nonfinite_result", "after")
+
+    def test_indeterminate_monthly_sum_is_not_evidence_of_equality(self):
+        # SQLite returns NULL for indeterminate opposite infinities. All-null
+        # monthly totals are also not verifiable monetary totals.
+        for left in ([float("inf"), float("-inf")], [None]):
+            with self.subTest(left=left):
+                self.assert_gate_error(self.gate(left, left), "indeterminate_total", "before")
+
+    def test_finite_reals_and_null_detail_controls(self):
+        self.assertEqual(self.gate([1.25, 2.5], [1.25, 2.5]).returncode, 0)
+        self.assertEqual(self.gate([1.25, 2.5], [1.25, 3.5]).returncode, 1)
+        self.assertEqual(self.gate([None], [None], report="orders-by-id").returncode, 0)
+        self.assertEqual(self.gate(["Infinity"], ["Infinity"], report="orders-by-id").returncode, 0)
+
+class PostgreSQLNumericTransportTests(unittest.TestCase):
+    def read(self, kind, value, report="orders-by-id"):
+        # Exercise the actual transport decoder and comparator with trusted
+        # synthetic psql stdout, without connecting to a database.
+        tagged = [["integer", "1"], ["text", "month"], [kind,value]] if report=="orders-by-id" else [["text","month"],[kind,value]]
+        result = subprocess.CompletedProcess([], 0, json.dumps(tagged)+"\n", "")
+        with tempfile.TemporaryDirectory() as folder, patch("schema_drift.Path.is_socket", return_value=True), \
+             patch("schema_drift.which", return_value="/fixture/psql"), patch("schema_drift.subprocess.run", return_value=result):
+            reader = pg_reader(folder, 5432, "fixture_reader")
+            return reader("fixture", report, "after")
+
+    def test_postgres_special_numeric_result_rejected(self):
+        for kind in ("numeric", "real", "double precision"):
+            for value in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(kind=kind, value=value), self.assertRaisesRegex(GateError, "after:.*non-finite") as cm:
+                    self.read(kind, value)
+                self.assertEqual(cm.exception.code, "nonfinite_result")
+
+    def test_postgres_null_monthly_total_not_comparable(self):
+        with self.assertRaises(GateError) as cm:
+            self.read("numeric", None, "monthly-revenue")
+        self.assertEqual(cm.exception.code, "indeterminate_total")
+
+    def test_postgres_exact_decimal_and_literal_text_preserved(self):
+        for kind,value in (("numeric","9007199254740993.01"),("text","Infinity"),("text","NaN")):
+            columns, rows = self.read(kind,value)
+            self.assertEqual(next(iter(rows.values()))[-1], ("pg:"+kind,value))
+        self.assertEqual(next(iter(self.read("numeric",None)[1].values()))[-1],("null",None))
+
+if __name__ == "__main__":
+    unittest.main()
