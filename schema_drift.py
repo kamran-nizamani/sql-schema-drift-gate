@@ -23,6 +23,13 @@ REPORTS = {
         ("id",),
     ),
 }
+# SQLite SUM coerces TEXT/BLOB inputs, which can hide a migration error.
+# Keep the guard in the same grouped query, not an independent scan.
+SQLITE_MONTHLY_REVENUE = (
+    "SELECT month, SUM(usd_cents) AS revenue_cents,"
+    " COUNT(CASE WHEN typeof(usd_cents) IN ('text', 'blob') THEN 1 END)"
+    " AS invalid_monetary_inputs FROM reporting_sales GROUP BY month"
+)
 MAX_ROWS = 10_000
 TIMEOUT_SECONDS = 10
 DB_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,62}")
@@ -112,9 +119,25 @@ def read_snapshot(path, report, side):
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA trusted_schema=OFF")
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-            cur = db.execute(sql)
-            columns = tuple(i[0] for i in cur.description)
-            return collect_records(cur, columns, key_columns, side,
+            if report == "monthly-revenue":
+                cur = db.execute(SQLITE_MONTHLY_REVENUE)
+                # The diagnostic count is internal; preserve the public report
+                # columns, keys, and JSON schema for valid inputs.
+                columns = tuple(i[0] for i in cur.description[:-1])
+
+                def checked_rows():
+                    for month, total, invalid in cur:
+                        if invalid:
+                            raise GateError("invalid_monetary_input",
+                                            f"{side}: monthly revenue includes nonnumeric SQLite storage types")
+                        yield month, total
+
+                rows = checked_rows()
+            else:
+                cur = db.execute(sql)
+                columns = tuple(i[0] for i in cur.description)
+                rows = cur
+            return collect_records(rows, columns, key_columns, side,
                                    required_values=REQUIRED_REPORT_VALUES.get(report, ()))
     except OSError as exc:
         # OS errors can include an absolute snapshot path.
