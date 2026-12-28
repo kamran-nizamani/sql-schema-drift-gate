@@ -60,6 +60,23 @@ class PostgreSQLTests(unittest.TestCase):
                 ALTER TABLE orders ALTER COLUMN usd_cents TYPE numeric(30,2);
                 CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
                 UPDATE orders SET usd_cents = 9007199254740993.01 WHERE id=1;""",
+            "numeric_nan": """DROP VIEW reporting_sales;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE numeric;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = 'NaN'::numeric WHERE id=1;""",
+            "real_inf": """DROP VIEW reporting_sales;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE real;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = 'Infinity'::real WHERE id=1;""",
+            "double_negative_inf": """DROP VIEW reporting_sales;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE double precision;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = '-Infinity'::double precision WHERE id=1;""",
+            "null_total": "UPDATE orders SET usd_cents = NULL WHERE month='2026-11';",
+            "literal_text": """DROP VIEW reporting_sales;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE text;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = 'Infinity' WHERE id=1;""",
             "mutator": """CREATE TABLE public.audit(checks int);
                 INSERT INTO public.audit VALUES (0);
                 CREATE FUNCTION public.bump(cents integer) RETURNS integer LANGUAGE plpgsql VOLATILE
@@ -67,6 +84,7 @@ class PostgreSQLTests(unittest.TestCase):
                 DROP VIEW reporting_sales;
                 CREATE VIEW reporting_sales AS SELECT month, public.bump(usd_cents) AS usd_cents FROM orders;""",
         }
+        fixtures["numeric_nan_copy"] = fixtures["numeric_nan"]
         pg_schema = CREATE.replace("orders(id,", "orders(id integer,").replace("NULL, usd_cents);", "NULL, usd_cents integer);")
         for name, migration in fixtures.items():
             cls.psql("postgres", f'CREATE DATABASE "{name}"')
@@ -110,8 +128,8 @@ class PostgreSQLTests(unittest.TestCase):
         rows = RESULT.findall(result.stdout)
         return subprocess.CompletedProcess(args, 0, "\n".join(rows) + ("\n" if rows else ""), "")
 
-    def gate(self, after, report="monthly-revenue", socket=None):
-        args = ["--before", "before", "--after", after, "--report", report, "--pg-socket",
+    def gate(self, after, report="monthly-revenue", socket=None, *, before="before"):
+        args = ["--before", before, "--after", after, "--report", report, "--pg-socket",
                 str(self.socket if socket is None else socket), "--pg-port", str(PORT), "--pg-user", USER]
         if MODE == "standalone":
             out, err = StringIO(), StringIO()
@@ -142,6 +160,37 @@ class PostgreSQLTests(unittest.TestCase):
         self.assertEqual(out["changed"][0]["fields"]["usd_cents"], {
             "before": ["pg:integer", "12000"], "after": ["pg:numeric", "9007199254740993.01"],
         })
+
+    def test_native_nonfinite_values_and_totals_require_review(self):
+        for target in ("numeric_nan", "real_inf", "double_negative_inf"):
+            for report in ("orders-by-id", "monthly-revenue"):
+                with self.subTest(target=target, report=report):
+                    rc, out = self.gate(target, report)
+                    self.assertEqual(rc, 2, out)
+                    self.assertEqual(out["code"], "nonfinite_result")
+                    self.assertEqual(out["message"], "after: report contains a non-finite numeric value")
+
+    def test_native_equal_nan_totals_are_not_verified_equality(self):
+        # Distinct fixture databases can return the same tagged NaN result.
+        for report in ("orders-by-id", "monthly-revenue"):
+            with self.subTest(report=report):
+                rc, out = self.gate("numeric_nan_copy", report, before="numeric_nan")
+                self.assertEqual(rc, 2, out)
+                self.assertEqual(out["code"], "nonfinite_result")
+                self.assertTrue(out["message"].startswith("before:"))
+
+    def test_native_null_total_and_nullable_detail_remain_distinct(self):
+        rc, out = self.gate("null_total")
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(out["code"], "indeterminate_total")
+        rc, out = self.gate("null_total", "orders-by-id")
+        self.assertEqual((rc, out["status"]), (1, "drift"))
+        self.assertEqual(out["changed"][0]["fields"]["usd_cents"]["after"], ["null", None])
+
+    def test_native_text_named_infinity_is_not_a_numeric_special_value(self):
+        rc, out = self.gate("literal_text", "orders-by-id")
+        self.assertEqual((rc, out["status"]), (1, "drift"))
+        self.assertEqual(out["changed"][0]["fields"]["usd_cents"]["after"], ["pg:text", "Infinity"])
 
     def test_valid_socket_cannot_be_combined_with_tcp_host(self):
         for target, socket in (
