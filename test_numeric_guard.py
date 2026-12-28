@@ -54,6 +54,40 @@ class SQLiteNumericTests(unittest.TestCase):
             with self.subTest(left=left):
                 self.assert_gate_error(self.gate(left, left), "indeterminate_total", "before")
 
+    def test_monthly_sum_rejects_silent_sqlite_text_and_blob_coercion(self):
+        # SUM silently treats invalid TEXT/BLOB as zero and parses numeric
+        # strings; a migration can therefore report identical totals.
+        for corrupt in ("SYNTHETIC_PRIVATE_MARKER", b"invalid", "1.5"):
+            normal = 1.5 if corrupt == "1.5" else 0.0
+            clean, invalid = [500.0, normal], [500.0, corrupt]
+            for side, left, right in (("before", invalid, clean), ("after", clean, invalid)):
+                for summary in (False, True):
+                    with self.subTest(corrupt=corrupt, side=side, summary=summary):
+                        r = self.gate(left, right, summary=summary)
+                        self.assert_gate_error(r, "invalid_monetary_input", side)
+                        self.assertNotIn("SYNTHETIC_PRIVATE_MARKER", r.stderr)
+
+    def test_monthly_numeric_affinity_and_nullable_detail_controls(self):
+        # NULL alongside a finite value is allowed by SQL SUM semantics.
+        self.assertEqual(self.gate([500.0, None], [500.0, None]).returncode, 0)
+        # Detail reports are typed comparisons, not monetary validation.
+        self.assertEqual(self.gate(["1.5"], ["1.5"], report="orders-by-id").returncode, 0)
+        self.assertEqual(self.gate([b"invalid"], [b"invalid"], report="orders-by-id").returncode, 0)
+        # Actual SQLite numeric affinity can convert a numeric string to REAL.
+        # Validate the stored type rather than the original Python input.
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [Path(folder) / name for name in ("b.sqlite3", "a.sqlite3")]
+            for path in paths:
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute("CREATE TABLE reporting_sales(month TEXT, usd_cents REAL)")
+                    db.execute("INSERT INTO reporting_sales VALUES (?,?)", ("2026-12", "1.5"))
+                    self.assertEqual(db.execute("SELECT typeof(usd_cents) FROM reporting_sales").fetchone()[0], "real")
+                    db.commit()
+            r = subprocess.run([sys.executable, str(SCRIPT), "--before", str(paths[0]), "--after", str(paths[1]),
+                                "--report", "monthly-revenue"], capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout)["changed"], [])
+
     def test_finite_reals_and_null_detail_controls(self):
         self.assertEqual(self.gate([1.25, 2.5], [1.25, 2.5]).returncode, 0)
         self.assertEqual(self.gate([1.25, 2.5], [1.25, 3.5]).returncode, 1)
