@@ -36,6 +36,7 @@ DB_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,62}")
 SQLITE_SIGNATURE = b"SQLite format 3\0"
 # Built-in PostgreSQL types that can carry special numeric values.
 PG_SPECIAL_NUMERIC_TYPES = frozenset({"pg:numeric", "pg:real", "pg:double precision"})
+PG_SPECIAL_NUMERIC_VALUES = frozenset({"Infinity", "-Infinity", "NaN"})
 REQUIRED_REPORT_VALUES = {"monthly-revenue": ("revenue_cents",)}
 
 
@@ -79,7 +80,7 @@ def collect_records(rows, columns, key_columns, side, encode=typed, *, required_
             # PostgreSQL's tagged built-in numeric values can be special too.
             # Ordinary text such as a product named "Infinity" is not numeric.
             if ((kind == "real" and value in {"inf", "-inf", "nan"})
-                    or (kind in PG_SPECIAL_NUMERIC_TYPES and value in {"Infinity", "-Infinity", "NaN"})):
+                    or (kind in PG_SPECIAL_NUMERIC_TYPES and value in PG_SPECIAL_NUMERIC_VALUES)):
                 raise GateError("nonfinite_result", f"{side}: report contains a non-finite numeric value")
             # SQLite can return NULL for opposite infinities. A monthly
             # monetary total is not verifiable when NULL, whatever the cause.
@@ -197,13 +198,25 @@ def pg_reader(socket_dir, port, user):
             "orders-by-id": ("id", "month", "usd_cents"),
         }[report]
         tagged = ", ".join(
-            f"pg_catalog.json_build_array(pg_catalog.pg_typeof(q.{c})::text, q.{c}::text)"
+            f"pg_catalog.json_build_array(pg_catalog.pg_typeof(q.{c})::text, q.{c}::text, "
+            f"pg_catalog.pg_typeof(q.{c})::pg_catalog.oid IN "
+            "(SELECT type_oid FROM special_numeric_types))"
             for c in columns
         )
         query = (
             "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; "
             "SET LOCAL search_path = pg_catalog, public; "
             f"SET LOCAL statement_timeout = '{TIMEOUT_SECONDS}s'; "
+            # Follow domains of domains using catalog OIDs (rather than requiring
+            # PostgreSQL 17's pg_basetype). The boolean is transport-only, so
+            # finite values retain their declared type in the report JSON.
+            "WITH RECURSIVE special_numeric_types(type_oid) AS ("
+            " SELECT oid FROM pg_catalog.pg_type WHERE oid IN "
+            " ('pg_catalog.numeric'::pg_catalog.regtype, 'pg_catalog.float4'::pg_catalog.regtype,"
+            " 'pg_catalog.float8'::pg_catalog.regtype)"
+            " UNION ALL SELECT t.oid FROM pg_catalog.pg_type AS t"
+            " JOIN special_numeric_types AS s ON t.typbasetype = s.type_oid"
+            ") "
             f"SELECT pg_catalog.json_build_array({tagged})::text FROM ("
             f"{sql} LIMIT {MAX_ROWS + 1}) AS q; ROLLBACK;"
         )
@@ -234,10 +247,14 @@ def pg_reader(socket_dir, port, user):
                     raise ValueError("unexpected columns")
                 row = []
                 for cell in value:
-                    if (not isinstance(cell, list) or len(cell) != 2
+                    if (not isinstance(cell, list) or len(cell) != 3
                             or not isinstance(cell[0], str) or not cell[0]
-                            or (cell[1] is not None and not isinstance(cell[1], str))):
+                            or (cell[1] is not None and not isinstance(cell[1], str))
+                            or type(cell[2]) is not bool):
                         raise ValueError("invalid tagged value")
+                    if cell[2] and cell[1] in PG_SPECIAL_NUMERIC_VALUES:
+                        raise GateError("nonfinite_result",
+                                        f"{side}: report contains a non-finite numeric value")
                     row.append(("null", None) if cell[1] is None else ("pg:" + cell[0], cell[1]))
                 yield row
 
