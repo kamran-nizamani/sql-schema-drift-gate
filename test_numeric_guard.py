@@ -95,10 +95,13 @@ class SQLiteNumericTests(unittest.TestCase):
         self.assertEqual(self.gate(["Infinity"], ["Infinity"], report="orders-by-id").returncode, 0)
 
 class PostgreSQLNumericTransportTests(unittest.TestCase):
-    def read(self, kind, value, report="orders-by-id"):
+    def read(self, kind, value, report="orders-by-id", numeric=None):
         # Exercise the actual transport decoder and comparator with trusted
         # synthetic psql stdout, without connecting to a database.
-        tagged = [["integer", "1"], ["text", "month"], [kind,value]] if report=="orders-by-id" else [["text","month"],[kind,value]]
+        if numeric is None:
+            numeric = kind in {"numeric", "real", "double precision"}
+        cell = [kind, value, numeric]
+        tagged = [["integer", "1", False], ["text", "month", False], cell] if report=="orders-by-id" else [["text", "month", False], cell]
         result = subprocess.CompletedProcess([], 0, json.dumps(tagged)+"\n", "")
         with tempfile.TemporaryDirectory() as folder, patch("schema_drift.Path.is_socket", return_value=True), \
              patch("schema_drift.which", return_value="/fixture/psql"), patch("schema_drift.subprocess.run", return_value=result):
@@ -111,6 +114,20 @@ class PostgreSQLNumericTransportTests(unittest.TestCase):
                 with self.subTest(kind=kind, value=value), self.assertRaisesRegex(GateError, "after:.*non-finite") as cm:
                     self.read(kind, value)
                 self.assertEqual(cm.exception.code, "nonfinite_result")
+
+    def test_postgres_domain_numeric_marker_and_transport_validation(self):
+        for value in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(value=value), self.assertRaises(GateError) as cm:
+                self.read("money_nested", value, numeric=True)
+            self.assertEqual(cm.exception.code, "nonfinite_result")
+        self.assertEqual(next(iter(self.read("money_nested", "9007199254740993.01", numeric=True)[1].values()))[-1],
+                         ("pg:money_nested", "9007199254740993.01"))
+        self.assertEqual(next(iter(self.read("money_text", "Infinity", numeric=False)[1].values()))[-1],
+                         ("pg:money_text", "Infinity"))
+        for invalid in (1, "true", []):
+            with self.subTest(invalid=invalid), self.assertRaises(GateError) as cm:
+                self.read("money_nested", "NaN", numeric=invalid)
+            self.assertEqual(cm.exception.code, "invalid_pg_result")
 
     def test_postgres_null_monthly_total_not_comparable(self):
         with self.assertRaises(GateError) as cm:
