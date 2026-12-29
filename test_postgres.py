@@ -72,6 +72,34 @@ class PostgreSQLTests(unittest.TestCase):
                 ALTER TABLE orders ALTER COLUMN usd_cents TYPE double precision;
                 CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
                 UPDATE orders SET usd_cents = '-Infinity'::double precision WHERE id=1;""",
+            "domain_nan": """DROP VIEW reporting_sales;
+                CREATE DOMAIN public.money_exact AS numeric;
+                CREATE DOMAIN public.money_nested AS public.money_exact;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE public.money_nested;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = 'NaN' WHERE id=1;""",
+            "domain_real_inf": """DROP VIEW reporting_sales;
+                CREATE DOMAIN public.money_real AS real;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE public.money_real;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = 'Infinity' WHERE id=1;""",
+            "domain_double_negative_inf": """DROP VIEW reporting_sales;
+                CREATE DOMAIN public.money_double AS double precision;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE public.money_double;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = '-Infinity' WHERE id=1;""",
+            "domain_finite": """DROP VIEW reporting_sales;
+                CREATE DOMAIN public.money_exact AS numeric;
+                CREATE DOMAIN public.money_nested AS public.money_exact;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE public.money_nested;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = 9007199254740993.01 WHERE id=1;
+                UPDATE orders SET usd_cents = NULL WHERE id=2;""",
+            "domain_text": """DROP VIEW reporting_sales;
+                CREATE DOMAIN public.money_text AS text;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE public.money_text;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = 'Infinity' WHERE id=1;""",
             "null_total": "UPDATE orders SET usd_cents = NULL WHERE month='2026-11';",
             "literal_text": """DROP VIEW reporting_sales;
                 ALTER TABLE orders ALTER COLUMN usd_cents TYPE text;
@@ -85,6 +113,8 @@ class PostgreSQLTests(unittest.TestCase):
                 CREATE VIEW reporting_sales AS SELECT month, public.bump(usd_cents) AS usd_cents FROM orders;""",
         }
         fixtures["numeric_nan_copy"] = fixtures["numeric_nan"]
+        fixtures["domain_nan_copy"] = fixtures["domain_nan"]
+        fixtures["domain_finite_copy"] = fixtures["domain_finite"]
         pg_schema = CREATE.replace("orders(id,", "orders(id integer,").replace("NULL, usd_cents);", "NULL, usd_cents integer);")
         for name, migration in fixtures.items():
             cls.psql("postgres", f'CREATE DATABASE "{name}"')
@@ -191,6 +221,31 @@ class PostgreSQLTests(unittest.TestCase):
         rc, out = self.gate("literal_text", "orders-by-id")
         self.assertEqual((rc, out["status"]), (1, "drift"))
         self.assertEqual(out["changed"][0]["fields"]["usd_cents"]["after"], ["pg:text", "Infinity"])
+
+    def test_domain_special_values_are_not_normal_drift_or_equal_results(self):
+        for target in ("domain_nan", "domain_real_inf", "domain_double_negative_inf"):
+            for report in ("orders-by-id", "monthly-revenue"):
+                with self.subTest(target=target, report=report):
+                    rc, out = self.gate(target, report)
+                    self.assertEqual((rc, out.get("code")), (2, "nonfinite_result"), out)
+        for report in ("orders-by-id", "monthly-revenue"):
+            with self.subTest(equal_nan=report):
+                rc, out = self.gate("domain_nan_copy", report, before="domain_nan")
+                self.assertEqual((rc, out.get("code")), (2, "nonfinite_result"), out)
+                self.assertTrue(out["message"].startswith("before:"))
+
+    def test_finite_and_text_domains_preserve_declared_type_and_null(self):
+        rc, out = self.gate("domain_finite", "orders-by-id")
+        self.assertEqual((rc, out["status"]), (1, "drift"))
+        self.assertEqual(out["changed"][0]["fields"]["usd_cents"]["after"],
+                         ["pg:money_nested", "9007199254740993.01"])
+        self.assertEqual(out["changed"][1]["fields"]["usd_cents"]["after"], ["null", None])
+        rc, out = self.gate("domain_finite_copy", "orders-by-id", before="domain_finite")
+        self.assertEqual((rc, out["status"]), (0, "unchanged"))
+        rc, out = self.gate("domain_text", "orders-by-id")
+        self.assertEqual((rc, out["status"]), (1, "drift"))
+        self.assertEqual(out["changed"][0]["fields"]["usd_cents"]["after"],
+                         ["pg:money_text", "Infinity"])
 
     def test_valid_socket_cannot_be_combined_with_tcp_host(self):
         for target, socket in (
