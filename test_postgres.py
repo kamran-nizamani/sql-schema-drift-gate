@@ -127,6 +127,18 @@ class PostgreSQLTests(unittest.TestCase):
                 ALTER DATABASE {name} SET extra_float_digits = -3;"""
         fixtures["float_low_precision_copy"] = fixtures["float_low_precision_a"].replace(
             "ALTER DATABASE float_low_precision_a", "ALTER DATABASE float_low_precision_copy")
+        # Different date ordering can serialize distinct dates to the same
+        # text in SQL output style, and the same date to different text.
+        for name, date, style in (
+            ("date_style_dmy", "2026-01-02", "SQL, DMY"),
+            ("date_style_mdy", "2026-02-01", "SQL, MDY"),
+            ("date_style_copy", "2026-01-02", "SQL, MDY"),
+        ):
+            fixtures[name] = f"""DROP VIEW reporting_sales;
+                ALTER TABLE orders ALTER COLUMN month TYPE date USING (month || '-01')::date;
+                UPDATE orders SET month = DATE '{date}';
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                ALTER DATABASE {name} SET DateStyle = '{style}';"""
         pg_schema = CREATE.replace("orders(id,", "orders(id integer,").replace("NULL, usd_cents);", "NULL, usd_cents integer);")
         for name, migration in fixtures.items():
             cls.psql("postgres", f'CREATE DATABASE "{name}"')
@@ -167,8 +179,11 @@ class PostgreSQLTests(unittest.TestCase):
         database = args[args.index("-d") + 1]
         # Single-user mode does not load per-database connection settings.
         # Emulate only that initial session state for the low-precision
-        # fixtures; the comparison SQL itself still runs unchanged.
+        # and date-style fixtures; the comparison SQL still runs unchanged.
         prefix = "SET extra_float_digits = -3; " if database.startswith("float_low_precision_") else ""
+        if database.startswith("date_style_"):
+            style = "SQL, DMY" if database == "date_style_dmy" else "SQL, MDY"
+            prefix = f"SET DateStyle = '{style}'; "
         result = self.standalone(database, prefix + kwargs["input"])
         if result.returncode or re.search(r"\b(?:ERROR|FATAL|PANIC):", result.stderr):
             return subprocess.CompletedProcess(args, 1, "", result.stderr)
@@ -219,6 +234,26 @@ class PostgreSQLTests(unittest.TestCase):
                     "after": ["pg:double precision", "1.000000000000002"],
                 })
                 rc, out = self.gate("float_low_precision_copy", report, before="float_low_precision_a")
+                self.assertEqual((rc, out["status"]), (0, "unchanged"), out)
+
+    def test_date_style_cannot_hide_distinct_dates_or_create_false_drift(self):
+        for report in ("orders-by-id", "monthly-revenue"):
+            with self.subTest(report=report, case="different dates"):
+                rc, out = self.gate("date_style_mdy", report, before="date_style_dmy")
+                self.assertEqual((rc, out["status"]), (1, "drift"), out)
+                if report == "orders-by-id":
+                    self.assertEqual(len(out["changed"]), 3)
+                    self.assertEqual(out["changed"][0]["fields"]["month"], {
+                        "before": ["pg:date", "2026-01-02"], "after": ["pg:date", "2026-02-01"],
+                    })
+                else:
+                    self.assertEqual((len(out["missing"]), len(out["new"]), out["changed"]), (1, 1, []))
+                    self.assertEqual(out["missing"][0]["key"], [["pg:date", "2026-01-02"]])
+                    self.assertEqual(out["new"][0]["key"], [["pg:date", "2026-02-01"]])
+                    self.assertEqual(out["missing"][0]["row"]["revenue_cents"], ["pg:bigint", "24000"])
+                    self.assertEqual(out["new"][0]["row"]["revenue_cents"], ["pg:bigint", "24000"])
+            with self.subTest(report=report, case="same date with different style"):
+                rc, out = self.gate("date_style_copy", report, before="date_style_dmy")
                 self.assertEqual((rc, out["status"]), (0, "unchanged"), out)
 
     def test_native_nonfinite_values_and_totals_require_review(self):
