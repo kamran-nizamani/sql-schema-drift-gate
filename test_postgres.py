@@ -115,6 +115,18 @@ class PostgreSQLTests(unittest.TestCase):
         fixtures["numeric_nan_copy"] = fixtures["numeric_nan"]
         fixtures["domain_nan_copy"] = fixtures["domain_nan"]
         fixtures["domain_finite_copy"] = fixtures["domain_finite"]
+        # Legacy database display settings must not make nearby, distinct
+        # binary floating point values appear equal via their text casts.
+        for name, amount in (("float_low_precision_a", "1.000000000000001"),
+                             ("float_low_precision_b", "1.000000000000002")):
+            fixtures[name] = f"""DROP VIEW reporting_sales;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE double precision;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents=0 WHERE id=2;
+                UPDATE orders SET usd_cents={amount} WHERE id=1;
+                ALTER DATABASE {name} SET extra_float_digits = -3;"""
+        fixtures["float_low_precision_copy"] = fixtures["float_low_precision_a"].replace(
+            "ALTER DATABASE float_low_precision_a", "ALTER DATABASE float_low_precision_copy")
         pg_schema = CREATE.replace("orders(id,", "orders(id integer,").replace("NULL, usd_cents);", "NULL, usd_cents integer);")
         for name, migration in fixtures.items():
             cls.psql("postgres", f'CREATE DATABASE "{name}"')
@@ -152,7 +164,12 @@ class PostgreSQLTests(unittest.TestCase):
         self.assertNotIn("PGHOSTADDR", kwargs["env"])
         self.assertNotIn("PGSERVICE", kwargs["env"])
         self.assertNotIn("PGPASSWORD", kwargs["env"])
-        result = self.standalone(args[args.index("-d") + 1], kwargs["input"])
+        database = args[args.index("-d") + 1]
+        # Single-user mode does not load per-database connection settings.
+        # Emulate only that initial session state for the low-precision
+        # fixtures; the comparison SQL itself still runs unchanged.
+        prefix = "SET extra_float_digits = -3; " if database.startswith("float_low_precision_") else ""
+        result = self.standalone(database, prefix + kwargs["input"])
         if result.returncode or re.search(r"\b(?:ERROR|FATAL|PANIC):", result.stderr):
             return subprocess.CompletedProcess(args, 1, "", result.stderr)
         rows = RESULT.findall(result.stdout)
@@ -190,6 +207,19 @@ class PostgreSQLTests(unittest.TestCase):
         self.assertEqual(out["changed"][0]["fields"]["usd_cents"], {
             "before": ["pg:integer", "12000"], "after": ["pg:numeric", "9007199254740993.01"],
         })
+
+    def test_distinct_floats_cannot_compare_equal_due_to_database_display_precision(self):
+        for report, column in (("orders-by-id", "usd_cents"),
+                               ("monthly-revenue", "revenue_cents")):
+            with self.subTest(report=report):
+                rc, out = self.gate("float_low_precision_b", report, before="float_low_precision_a")
+                self.assertEqual((rc, out["status"]), (1, "drift"), out)
+                self.assertEqual(out["changed"][0]["fields"][column], {
+                    "before": ["pg:double precision", "1.000000000000001"],
+                    "after": ["pg:double precision", "1.000000000000002"],
+                })
+                rc, out = self.gate("float_low_precision_copy", report, before="float_low_precision_a")
+                self.assertEqual((rc, out["status"]), (0, "unchanged"), out)
 
     def test_native_nonfinite_values_and_totals_require_review(self):
         for target in ("numeric_nan", "real_inf", "double_negative_inf"):
