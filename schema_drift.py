@@ -208,6 +208,9 @@ def pg_reader(socket_dir, port, user):
             "SET LOCAL search_path = pg_catalog, public; "
             # Ensure distinct stored floats cannot collapse in text casts.
             "SET LOCAL extra_float_digits = 3; "
+            # SQL/DMY and SQL/MDY can render different dates identically.
+            # Use the same unambiguous date representation in both snapshots.
+            "SET LOCAL DateStyle = 'ISO, YMD'; "
             f"SET LOCAL statement_timeout = '{TIMEOUT_SECONDS}s'; "
             # Follow domains of domains using catalog OIDs (rather than requiring
             # PostgreSQL 17's pg_basetype). The boolean is transport-only, so
