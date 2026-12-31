@@ -67,6 +67,58 @@ class SQLiteNumericTests(unittest.TestCase):
                         self.assert_gate_error(r, "invalid_monetary_input", side)
                         self.assertNotIn("SYNTHETIC_PRIVATE_MARKER", r.stderr)
 
+    def grouped_label_gate(self, declaration, left, right, *, summary=False):
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [Path(folder) / name for name in ("before.sqlite3", "after.sqlite3")]
+            for path, keys in zip(paths, (left, right)):
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute(f"CREATE TABLE reporting_sales(month {declaration}, usd_cents INTEGER)")
+                    db.executemany("INSERT INTO reporting_sales VALUES (?, 10)", [(key,) for key in keys])
+                    db.commit()
+            original = [path.read_bytes() for path in paths]
+            r = subprocess.run([sys.executable, str(SCRIPT), "--before", str(paths[0]),
+                                "--after", str(paths[1]), "--report", "monthly-revenue",
+                                *(["--summary"] if summary else [])],
+                               text=True, capture_output=True, timeout=10)
+            self.assertEqual([path.read_bytes() for path in paths], original)
+            return r
+
+    def test_monthly_group_cannot_hide_distinct_key_spellings_or_storage_types(self):
+        # SQLite GROUP BY uses the declared collation and numeric equality.
+        # A group may return an arbitrary representative with the same SUM
+        # even though exact typed key identities differ within that group.
+        for declaration, clean, ambiguous in (
+                ("TEXT COLLATE NOCASE", ["PRIVATE_LABEL", "PRIVATE_LABEL"],
+                 ["PRIVATE_LABEL", "private_label"]),
+                ("TEXT COLLATE RTRIM", ["PRIVATE_LABEL", "PRIVATE_LABEL"],
+                 ["PRIVATE_LABEL", "PRIVATE_LABEL "]),
+                ("", [1, 1], [1, 1.0])):
+            for side, left, right in (("before", ambiguous, clean), ("after", clean, ambiguous)):
+                for summary in (False, True):
+                    with self.subTest(declaration=declaration, side=side, summary=summary):
+                        r = self.grouped_label_gate(declaration, left, right, summary=summary)
+                        self.assert_gate_error(r, "ambiguous_group_key", side)
+                        self.assertNotIn("PRIVATE_LABEL", r.stderr)
+                        self.assertNotIn("private_label", r.stderr)
+            # Agreement of two ambiguous grouped results is not proof either.
+            with self.subTest(declaration=declaration, side="both"):
+                self.assert_gate_error(self.grouped_label_gate(declaration, ambiguous, ambiguous),
+                                       "ambiguous_group_key", "before")
+
+    def test_unambiguous_monthly_groups_preserve_existing_typed_keys_and_totals(self):
+        cases = (
+            ("TEXT COLLATE NOCASE", ["Jan", "Jan"], ["Jan", "Jan"], 0),
+            ("TEXT COLLATE BINARY", ["Jan", "jan"], ["Jan", "Jan"], 1),
+            ("", [1, 2.0], [1, 2.0], 0),
+            ("", [1, 1], [1.0, 1.0], 1),
+            ("NUMERIC", [1, 1.0], [1, 1], 0),
+        )
+        for declaration, left, right, expected in cases:
+            with self.subTest(declaration=declaration, left=left, right=right):
+                r = self.grouped_label_gate(declaration, left, right)
+                self.assertEqual(r.returncode, expected, r.stdout + r.stderr)
+                self.assertEqual(json.loads(r.stdout)["status"], "unchanged" if expected == 0 else "drift")
+
     def test_monthly_numeric_affinity_and_nullable_detail_controls(self):
         # NULL alongside a finite value is allowed by SQL SUM semantics.
         self.assertEqual(self.gate([500.0, None], [500.0, None]).returncode, 0)
