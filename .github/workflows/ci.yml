@@ -17,4 +17,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: python -m unittest -v test_schema_drift
+      - run: python -m unittest -v test_schema_drift test_numeric_guard
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Locate the runner's preinstalled PostgreSQL binaries
+        run: |
+          test -x /usr/lib/postgresql/16/bin/initdb
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+      - name: Verify real psql and isolated Unix socket reports
+        env:
+          RUN_POSTGRES_TESTS: '1'
+        run: |
+          postgres --version
+          psql --version
+          python -m unittest -v test_postgres

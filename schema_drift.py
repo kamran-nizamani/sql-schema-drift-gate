@@ -23,10 +23,30 @@ REPORTS = {
         ("id",),
     ),
 }
+# SQLite SUM coerces TEXT/BLOB inputs, which can hide a migration error.
+# Keep the guards in the same grouped query, not independent scans.
+# GROUP BY can merge distinct text labels under the source collation,
+# or integer/real keys under numeric equality. Numeric equality also
+# combines both signed REAL zero representations. Require an unambiguous
+# representative for the gate's typed key comparison.
+SQLITE_MONTHLY_REVENUE = (
+    "SELECT month, SUM(usd_cents) AS revenue_cents,"
+    " COUNT(CASE WHEN typeof(usd_cents) IN ('text', 'blob') THEN 1 END)"
+    " AS invalid_monetary_inputs,"
+    " COUNT(DISTINCT month COLLATE BINARY) AS binary_key_count,"
+    " COUNT(DISTINCT typeof(month)) AS key_type_count,"
+    " COUNT(DISTINCT CASE WHEN typeof(month)='real' AND month=0"
+    " THEN schema_drift_real_zero_hex(month) END) AS zero_sign_count"
+    " FROM reporting_sales GROUP BY month"
+)
 MAX_ROWS = 10_000
 TIMEOUT_SECONDS = 10
 DB_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,62}")
 SQLITE_SIGNATURE = b"SQLite format 3\0"
+# Built-in PostgreSQL types that can carry special numeric values.
+PG_SPECIAL_NUMERIC_TYPES = frozenset({"pg:numeric", "pg:real", "pg:double precision"})
+PG_SPECIAL_NUMERIC_VALUES = frozenset({"Infinity", "-Infinity", "NaN"})
+REQUIRED_REPORT_VALUES = {"monthly-revenue": ("revenue_cents",)}
 
 
 class GateError(ValueError):
@@ -51,8 +71,9 @@ def typed(value):
     raise TypeError(f"Unexpected SQL result type: {type(value).__name__}")
 
 
-def collect_records(rows, columns, key_columns, side, encode=typed):
-    if not columns or len(columns) != len(set(columns)) or not set(key_columns) <= set(columns):
+def collect_records(rows, columns, key_columns, side, encode=typed, *, required_values=()):
+    if (not columns or len(columns) != len(set(columns))
+            or not (set(key_columns) | set(required_values)) <= set(columns)):
         raise GateError("invalid_columns", f"{side}: invalid report columns")
     indexes = tuple(columns.index(c) for c in key_columns)
     records = {}
@@ -63,6 +84,17 @@ def collect_records(rows, columns, key_columns, side, encode=typed):
         key = tuple(row[i] for i in indexes)
         if any(part[0] == "null" for part in key):
             raise GateError("null_key", f"{side}: report has a null key")
+        for column, (kind, value) in zip(columns, row):
+            # SQLite SUM can turn different finite inputs into equal infinities.
+            # PostgreSQL's tagged built-in numeric values can be special too.
+            # Ordinary text such as a product named "Infinity" is not numeric.
+            if ((kind == "real" and value in {"inf", "-inf", "nan"})
+                    or (kind in PG_SPECIAL_NUMERIC_TYPES and value in PG_SPECIAL_NUMERIC_VALUES)):
+                raise GateError("nonfinite_result", f"{side}: report contains a non-finite numeric value")
+            # SQLite can return NULL for opposite infinities. A monthly
+            # monetary total is not verifiable when NULL, whatever the cause.
+            if column in required_values and kind == "null":
+                raise GateError("indeterminate_total", f"{side}: report contains a null monetary total")
         if key in records:
             raise GateError("duplicate_key", f"{side}: duplicate report key")
         records[key] = row
@@ -97,9 +129,33 @@ def read_snapshot(path, report, side):
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA trusted_schema=OFF")
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-            cur = db.execute(sql)
-            columns = tuple(i[0] for i in cur.description)
-            return collect_records(cur, columns, key_columns, side)
+            if report == "monthly-revenue":
+                # SQLite's normal equality and formatting erase the sign of
+                # zero. Encode REAL zero exactly as typed() does, only in
+                # the comparison SELECT (not in the source snapshot/view).
+                db.create_function("schema_drift_real_zero_hex", 1, float.hex, deterministic=True)
+                cur = db.execute(SQLITE_MONTHLY_REVENUE)
+                # The guard counts are internal; preserve the public report
+                # columns, keys, and JSON schema for valid inputs.
+                columns = tuple(i[0] for i in cur.description[:-4])
+
+                def checked_rows():
+                    for month, total, invalid, binary_keys, key_types, zero_signs in cur:
+                        if invalid:
+                            raise GateError("invalid_monetary_input",
+                                            f"{side}: monthly revenue includes nonnumeric SQLite storage types")
+                        if binary_keys > 1 or key_types > 1 or zero_signs > 1:
+                            raise GateError("ambiguous_group_key",
+                                            f"{side}: a monthly revenue group combines distinct label values or storage types")
+                        yield month, total
+
+                rows = checked_rows()
+            else:
+                cur = db.execute(sql)
+                columns = tuple(i[0] for i in cur.description)
+                rows = cur
+            return collect_records(rows, columns, key_columns, side,
+                                   required_values=REQUIRED_REPORT_VALUES.get(report, ()))
     except OSError as exc:
         # OS errors can include an absolute snapshot path.
         raise GateError("invalid_snapshot", f"{side}: {exc}",
@@ -158,13 +214,30 @@ def pg_reader(socket_dir, port, user):
             "orders-by-id": ("id", "month", "usd_cents"),
         }[report]
         tagged = ", ".join(
-            f"pg_catalog.json_build_array(pg_catalog.pg_typeof(q.{c})::text, q.{c}::text)"
+            f"pg_catalog.json_build_array(pg_catalog.pg_typeof(q.{c})::text, q.{c}::text, "
+            f"pg_catalog.pg_typeof(q.{c})::pg_catalog.oid IN "
+            "(SELECT type_oid FROM special_numeric_types))"
             for c in columns
         )
         query = (
             "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; "
             "SET LOCAL search_path = pg_catalog, public; "
+            # Ensure distinct stored floats cannot collapse in text casts.
+            "SET LOCAL extra_float_digits = 3; "
+            # SQL/DMY and SQL/MDY can render different dates identically.
+            # Use the same unambiguous date representation in both snapshots.
+            "SET LOCAL DateStyle = 'ISO, YMD'; "
             f"SET LOCAL statement_timeout = '{TIMEOUT_SECONDS}s'; "
+            # Follow domains of domains using catalog OIDs (rather than requiring
+            # PostgreSQL 17's pg_basetype). The boolean is transport-only, so
+            # finite values retain their declared type in the report JSON.
+            "WITH RECURSIVE special_numeric_types(type_oid) AS ("
+            " SELECT oid FROM pg_catalog.pg_type WHERE oid IN "
+            " ('pg_catalog.numeric'::pg_catalog.regtype, 'pg_catalog.float4'::pg_catalog.regtype,"
+            " 'pg_catalog.float8'::pg_catalog.regtype)"
+            " UNION ALL SELECT t.oid FROM pg_catalog.pg_type AS t"
+            " JOIN special_numeric_types AS s ON t.typbasetype = s.type_oid"
+            ") "
             f"SELECT pg_catalog.json_build_array({tagged})::text FROM ("
             f"{sql} LIMIT {MAX_ROWS + 1}) AS q; ROLLBACK;"
         )
@@ -195,15 +268,20 @@ def pg_reader(socket_dir, port, user):
                     raise ValueError("unexpected columns")
                 row = []
                 for cell in value:
-                    if (not isinstance(cell, list) or len(cell) != 2
+                    if (not isinstance(cell, list) or len(cell) != 3
                             or not isinstance(cell[0], str) or not cell[0]
-                            or (cell[1] is not None and not isinstance(cell[1], str))):
+                            or (cell[1] is not None and not isinstance(cell[1], str))
+                            or type(cell[2]) is not bool):
                         raise ValueError("invalid tagged value")
+                    if cell[2] and cell[1] in PG_SPECIAL_NUMERIC_VALUES:
+                        raise GateError("nonfinite_result",
+                                        f"{side}: report contains a non-finite numeric value")
                     row.append(("null", None) if cell[1] is None else ("pg:" + cell[0], cell[1]))
                 yield row
 
         try:
-            return collect_records(decoded_rows(), columns, key_columns, side, encode=lambda value: value)
+            return collect_records(decoded_rows(), columns, key_columns, side, encode=lambda value: value,
+                                   required_values=REQUIRED_REPORT_VALUES.get(report, ()))
         except GateError:
             raise
         except ValueError as exc:

@@ -60,6 +60,51 @@ class PostgreSQLTests(unittest.TestCase):
                 ALTER TABLE orders ALTER COLUMN usd_cents TYPE numeric(30,2);
                 CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
                 UPDATE orders SET usd_cents = 9007199254740993.01 WHERE id=1;""",
+            "numeric_nan": """DROP VIEW reporting_sales;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE numeric;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = 'NaN'::numeric WHERE id=1;""",
+            "real_inf": """DROP VIEW reporting_sales;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE real;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = 'Infinity'::real WHERE id=1;""",
+            "double_negative_inf": """DROP VIEW reporting_sales;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE double precision;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = '-Infinity'::double precision WHERE id=1;""",
+            "domain_nan": """DROP VIEW reporting_sales;
+                CREATE DOMAIN public.money_exact AS numeric;
+                CREATE DOMAIN public.money_nested AS public.money_exact;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE public.money_nested;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = 'NaN' WHERE id=1;""",
+            "domain_real_inf": """DROP VIEW reporting_sales;
+                CREATE DOMAIN public.money_real AS real;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE public.money_real;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = 'Infinity' WHERE id=1;""",
+            "domain_double_negative_inf": """DROP VIEW reporting_sales;
+                CREATE DOMAIN public.money_double AS double precision;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE public.money_double;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = '-Infinity' WHERE id=1;""",
+            "domain_finite": """DROP VIEW reporting_sales;
+                CREATE DOMAIN public.money_exact AS numeric;
+                CREATE DOMAIN public.money_nested AS public.money_exact;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE public.money_nested;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = 9007199254740993.01 WHERE id=1;
+                UPDATE orders SET usd_cents = NULL WHERE id=2;""",
+            "domain_text": """DROP VIEW reporting_sales;
+                CREATE DOMAIN public.money_text AS text;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE public.money_text;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = 'Infinity' WHERE id=1;""",
+            "null_total": "UPDATE orders SET usd_cents = NULL WHERE month='2026-11';",
+            "literal_text": """DROP VIEW reporting_sales;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE text;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents = 'Infinity' WHERE id=1;""",
             "mutator": """CREATE TABLE public.audit(checks int);
                 INSERT INTO public.audit VALUES (0);
                 CREATE FUNCTION public.bump(cents integer) RETURNS integer LANGUAGE plpgsql VOLATILE
@@ -67,6 +112,33 @@ class PostgreSQLTests(unittest.TestCase):
                 DROP VIEW reporting_sales;
                 CREATE VIEW reporting_sales AS SELECT month, public.bump(usd_cents) AS usd_cents FROM orders;""",
         }
+        fixtures["numeric_nan_copy"] = fixtures["numeric_nan"]
+        fixtures["domain_nan_copy"] = fixtures["domain_nan"]
+        fixtures["domain_finite_copy"] = fixtures["domain_finite"]
+        # Legacy database display settings must not make nearby, distinct
+        # binary floating point values appear equal via their text casts.
+        for name, amount in (("float_low_precision_a", "1.000000000000001"),
+                             ("float_low_precision_b", "1.000000000000002")):
+            fixtures[name] = f"""DROP VIEW reporting_sales;
+                ALTER TABLE orders ALTER COLUMN usd_cents TYPE double precision;
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                UPDATE orders SET usd_cents=0 WHERE id=2;
+                UPDATE orders SET usd_cents={amount} WHERE id=1;
+                ALTER DATABASE {name} SET extra_float_digits = -3;"""
+        fixtures["float_low_precision_copy"] = fixtures["float_low_precision_a"].replace(
+            "ALTER DATABASE float_low_precision_a", "ALTER DATABASE float_low_precision_copy")
+        # Different date ordering can serialize distinct dates to the same
+        # text in SQL output style, and the same date to different text.
+        for name, date, style in (
+            ("date_style_dmy", "2026-01-02", "SQL, DMY"),
+            ("date_style_mdy", "2026-02-01", "SQL, MDY"),
+            ("date_style_copy", "2026-01-02", "SQL, MDY"),
+        ):
+            fixtures[name] = f"""DROP VIEW reporting_sales;
+                ALTER TABLE orders ALTER COLUMN month TYPE date USING (month || '-01')::date;
+                UPDATE orders SET month = DATE '{date}';
+                CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders;
+                ALTER DATABASE {name} SET DateStyle = '{style}';"""
         pg_schema = CREATE.replace("orders(id,", "orders(id integer,").replace("NULL, usd_cents);", "NULL, usd_cents integer);")
         for name, migration in fixtures.items():
             cls.psql("postgres", f'CREATE DATABASE "{name}"')
@@ -104,14 +176,22 @@ class PostgreSQLTests(unittest.TestCase):
         self.assertNotIn("PGHOSTADDR", kwargs["env"])
         self.assertNotIn("PGSERVICE", kwargs["env"])
         self.assertNotIn("PGPASSWORD", kwargs["env"])
-        result = self.standalone(args[args.index("-d") + 1], kwargs["input"])
+        database = args[args.index("-d") + 1]
+        # Single-user mode does not load per-database connection settings.
+        # Emulate only that initial session state for the low-precision
+        # and date-style fixtures; the comparison SQL still runs unchanged.
+        prefix = "SET extra_float_digits = -3; " if database.startswith("float_low_precision_") else ""
+        if database.startswith("date_style_"):
+            style = "SQL, DMY" if database == "date_style_dmy" else "SQL, MDY"
+            prefix = f"SET DateStyle = '{style}'; "
+        result = self.standalone(database, prefix + kwargs["input"])
         if result.returncode or re.search(r"\b(?:ERROR|FATAL|PANIC):", result.stderr):
             return subprocess.CompletedProcess(args, 1, "", result.stderr)
         rows = RESULT.findall(result.stdout)
         return subprocess.CompletedProcess(args, 0, "\n".join(rows) + ("\n" if rows else ""), "")
 
-    def gate(self, after, report="monthly-revenue", socket=None):
-        args = ["--before", "before", "--after", after, "--report", report, "--pg-socket",
+    def gate(self, after, report="monthly-revenue", socket=None, *, before="before"):
+        args = ["--before", before, "--after", after, "--report", report, "--pg-socket",
                 str(self.socket if socket is None else socket), "--pg-port", str(PORT), "--pg-user", USER]
         if MODE == "standalone":
             out, err = StringIO(), StringIO()
@@ -142,6 +222,95 @@ class PostgreSQLTests(unittest.TestCase):
         self.assertEqual(out["changed"][0]["fields"]["usd_cents"], {
             "before": ["pg:integer", "12000"], "after": ["pg:numeric", "9007199254740993.01"],
         })
+
+    def test_distinct_floats_cannot_compare_equal_due_to_database_display_precision(self):
+        for report, column in (("orders-by-id", "usd_cents"),
+                               ("monthly-revenue", "revenue_cents")):
+            with self.subTest(report=report):
+                rc, out = self.gate("float_low_precision_b", report, before="float_low_precision_a")
+                self.assertEqual((rc, out["status"]), (1, "drift"), out)
+                self.assertEqual(out["changed"][0]["fields"][column], {
+                    "before": ["pg:double precision", "1.000000000000001"],
+                    "after": ["pg:double precision", "1.000000000000002"],
+                })
+                rc, out = self.gate("float_low_precision_copy", report, before="float_low_precision_a")
+                self.assertEqual((rc, out["status"]), (0, "unchanged"), out)
+
+    def test_date_style_cannot_hide_distinct_dates_or_create_false_drift(self):
+        for report in ("orders-by-id", "monthly-revenue"):
+            with self.subTest(report=report, case="different dates"):
+                rc, out = self.gate("date_style_mdy", report, before="date_style_dmy")
+                self.assertEqual((rc, out["status"]), (1, "drift"), out)
+                if report == "orders-by-id":
+                    self.assertEqual(len(out["changed"]), 3)
+                    self.assertEqual(out["changed"][0]["fields"]["month"], {
+                        "before": ["pg:date", "2026-01-02"], "after": ["pg:date", "2026-02-01"],
+                    })
+                else:
+                    self.assertEqual((len(out["missing"]), len(out["new"]), out["changed"]), (1, 1, []))
+                    self.assertEqual(out["missing"][0]["key"], [["pg:date", "2026-01-02"]])
+                    self.assertEqual(out["new"][0]["key"], [["pg:date", "2026-02-01"]])
+                    self.assertEqual(out["missing"][0]["row"]["revenue_cents"], ["pg:bigint", "24000"])
+                    self.assertEqual(out["new"][0]["row"]["revenue_cents"], ["pg:bigint", "24000"])
+            with self.subTest(report=report, case="same date with different style"):
+                rc, out = self.gate("date_style_copy", report, before="date_style_dmy")
+                self.assertEqual((rc, out["status"]), (0, "unchanged"), out)
+
+    def test_native_nonfinite_values_and_totals_require_review(self):
+        for target in ("numeric_nan", "real_inf", "double_negative_inf"):
+            for report in ("orders-by-id", "monthly-revenue"):
+                with self.subTest(target=target, report=report):
+                    rc, out = self.gate(target, report)
+                    self.assertEqual(rc, 2, out)
+                    self.assertEqual(out["code"], "nonfinite_result")
+                    self.assertEqual(out["message"], "after: report contains a non-finite numeric value")
+
+    def test_native_equal_nan_totals_are_not_verified_equality(self):
+        # Distinct fixture databases can return the same tagged NaN result.
+        for report in ("orders-by-id", "monthly-revenue"):
+            with self.subTest(report=report):
+                rc, out = self.gate("numeric_nan_copy", report, before="numeric_nan")
+                self.assertEqual(rc, 2, out)
+                self.assertEqual(out["code"], "nonfinite_result")
+                self.assertTrue(out["message"].startswith("before:"))
+
+    def test_native_null_total_and_nullable_detail_remain_distinct(self):
+        rc, out = self.gate("null_total")
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(out["code"], "indeterminate_total")
+        rc, out = self.gate("null_total", "orders-by-id")
+        self.assertEqual((rc, out["status"]), (1, "drift"))
+        self.assertEqual(out["changed"][0]["fields"]["usd_cents"]["after"], ["null", None])
+
+    def test_native_text_named_infinity_is_not_a_numeric_special_value(self):
+        rc, out = self.gate("literal_text", "orders-by-id")
+        self.assertEqual((rc, out["status"]), (1, "drift"))
+        self.assertEqual(out["changed"][0]["fields"]["usd_cents"]["after"], ["pg:text", "Infinity"])
+
+    def test_domain_special_values_are_not_normal_drift_or_equal_results(self):
+        for target in ("domain_nan", "domain_real_inf", "domain_double_negative_inf"):
+            for report in ("orders-by-id", "monthly-revenue"):
+                with self.subTest(target=target, report=report):
+                    rc, out = self.gate(target, report)
+                    self.assertEqual((rc, out.get("code")), (2, "nonfinite_result"), out)
+        for report in ("orders-by-id", "monthly-revenue"):
+            with self.subTest(equal_nan=report):
+                rc, out = self.gate("domain_nan_copy", report, before="domain_nan")
+                self.assertEqual((rc, out.get("code")), (2, "nonfinite_result"), out)
+                self.assertTrue(out["message"].startswith("before:"))
+
+    def test_finite_and_text_domains_preserve_declared_type_and_null(self):
+        rc, out = self.gate("domain_finite", "orders-by-id")
+        self.assertEqual((rc, out["status"]), (1, "drift"))
+        self.assertEqual(out["changed"][0]["fields"]["usd_cents"]["after"],
+                         ["pg:money_nested", "9007199254740993.01"])
+        self.assertEqual(out["changed"][1]["fields"]["usd_cents"]["after"], ["null", None])
+        rc, out = self.gate("domain_finite_copy", "orders-by-id", before="domain_finite")
+        self.assertEqual((rc, out["status"]), (0, "unchanged"))
+        rc, out = self.gate("domain_text", "orders-by-id")
+        self.assertEqual((rc, out["status"]), (1, "drift"))
+        self.assertEqual(out["changed"][0]["fields"]["usd_cents"]["after"],
+                         ["pg:money_text", "Infinity"])
 
     def test_valid_socket_cannot_be_combined_with_tcp_host(self):
         for target, socket in (
