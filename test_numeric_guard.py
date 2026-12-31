@@ -67,13 +67,16 @@ class SQLiteNumericTests(unittest.TestCase):
                         self.assert_gate_error(r, "invalid_monetary_input", side)
                         self.assertNotIn("SYNTHETIC_PRIVATE_MARKER", r.stderr)
 
-    def grouped_label_gate(self, declaration, left, right, *, summary=False):
+    def grouped_label_gate(self, declaration, left, right, *, summary=False, as_view=False):
         with tempfile.TemporaryDirectory() as folder:
             paths = [Path(folder) / name for name in ("before.sqlite3", "after.sqlite3")]
             for path, keys in zip(paths, (left, right)):
                 with closing(sqlite3.connect(path)) as db:
-                    db.execute(f"CREATE TABLE reporting_sales(month {declaration}, usd_cents INTEGER)")
-                    db.executemany("INSERT INTO reporting_sales VALUES (?, 10)", [(key,) for key in keys])
+                    table = "orders" if as_view else "reporting_sales"
+                    db.execute(f"CREATE TABLE {table}(month {declaration}, usd_cents INTEGER)")
+                    db.executemany(f"INSERT INTO {table} VALUES (?, 10)", [(key,) for key in keys])
+                    if as_view:
+                        db.execute("CREATE VIEW reporting_sales AS SELECT month, usd_cents FROM orders")
                     db.commit()
             original = [path.read_bytes() for path in paths]
             r = subprocess.run([sys.executable, str(SCRIPT), "--before", str(paths[0]),
@@ -104,6 +107,65 @@ class SQLiteNumericTests(unittest.TestCase):
             with self.subTest(declaration=declaration, side="both"):
                 self.assert_gate_error(self.grouped_label_gate(declaration, ambiguous, ambiguous),
                                        "ambiguous_group_key", "before")
+
+    def preserves_real_affinity_zero_sign(self):
+        # Older SQLite versions may normalize -0.0 to +0.0 on disk for
+        # REAL affinity. Verify the representation actually read, rather
+        # than demanding drift for a sign the source engine already lost.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "probe.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE probe(month REAL)")
+                db.execute("INSERT INTO probe VALUES (?)", (-0.0,))
+                db.commit()
+            with closing(sqlite3.connect(path)) as db:
+                value, kind = db.execute("SELECT month, typeof(month) FROM probe").fetchone()
+                self.assertEqual(kind, "real")
+                return value.hex() == "-0x0.0p+0"
+
+    def test_monthly_group_rejects_mixed_signed_real_zero_keys(self):
+        # SQLite numeric equality coalesces +0.0 and -0.0, even where
+        # the closed snapshot preserves both representations as REAL.
+        preserves_real = self.preserves_real_affinity_zero_sign()
+        for declaration, as_view in (("", False), ("REAL", False), ("BLOB", False), ("", True), ("REAL", True)):
+            preserved = declaration != "REAL" or preserves_real
+            clean = [0.0, 0.0]
+            ambiguous = [0.0, -0.0]
+            for side, left, right in (("before", ambiguous, clean), ("after", clean, ambiguous)):
+                for summary in (False, True):
+                    with self.subTest(declaration=declaration, as_view=as_view, side=side, summary=summary):
+                        r = self.grouped_label_gate(declaration, left, right, summary=summary, as_view=as_view)
+                        if preserved:
+                            self.assert_gate_error(r, "ambiguous_group_key", side)
+                        else:
+                            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with self.subTest(declaration=declaration, as_view=as_view, side="both"):
+                r = self.grouped_label_gate(declaration, ambiguous, ambiguous, as_view=as_view)
+                if preserved:
+                    self.assert_gate_error(r, "ambiguous_group_key", "before")
+                else:
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_monthly_group_preserves_unambiguous_zero_key_types_and_signs(self):
+        cases = (
+            ("", [0.0, 0.0], [0.0, 0.0], 0),
+            ("", [-0.0, -0.0], [-0.0, -0.0], 0),
+            ("", [0.0, 0.0], [-0.0, -0.0], 1),
+            ("REAL", [0.0, 0.0], [-0.0, -0.0], int(self.preserves_real_affinity_zero_sign())),
+            ("", [0, 0], [0, 0], 0),
+            ("TEXT", ["0", "0"], ["0", "0"], 0),
+            ("BLOB", [b"0", b"0"], [b"0", b"0"], 0),
+            ("", [-1.5, 1.5], [-1.5, 1.5], 0),
+        )
+        for declaration, left, right, expected in cases:
+            with self.subTest(declaration=declaration, left=left, right=right):
+                r = self.grouped_label_gate(declaration, left, right)
+                self.assertEqual(r.returncode, expected, r.stdout + r.stderr)
+                out = json.loads(r.stdout)
+                self.assertEqual(out["status"], "unchanged" if expected == 0 else "drift")
+                if expected == 1:
+                    self.assertEqual(out["missing"][0]["key"], [["real", "0x0.0p+0"]])
+                    self.assertEqual(out["new"][0]["key"], [["real", "-0x0.0p+0"]])
 
     def test_unambiguous_monthly_groups_preserve_existing_typed_keys_and_totals(self):
         cases = (
