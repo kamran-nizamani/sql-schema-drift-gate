@@ -24,11 +24,17 @@ REPORTS = {
     ),
 }
 # SQLite SUM coerces TEXT/BLOB inputs, which can hide a migration error.
-# Keep the guard in the same grouped query, not an independent scan.
+# Keep the guards in the same grouped query, not independent scans.
+# GROUP BY can merge distinct text labels under the source collation,
+# or integer/real keys under numeric equality. Require an unambiguous
+# representative for the gate's typed key comparison.
 SQLITE_MONTHLY_REVENUE = (
     "SELECT month, SUM(usd_cents) AS revenue_cents,"
     " COUNT(CASE WHEN typeof(usd_cents) IN ('text', 'blob') THEN 1 END)"
-    " AS invalid_monetary_inputs FROM reporting_sales GROUP BY month"
+    " AS invalid_monetary_inputs,"
+    " COUNT(DISTINCT month COLLATE BINARY) AS binary_key_count,"
+    " COUNT(DISTINCT typeof(month)) AS key_type_count"
+    " FROM reporting_sales GROUP BY month"
 )
 MAX_ROWS = 10_000
 TIMEOUT_SECONDS = 10
@@ -122,15 +128,18 @@ def read_snapshot(path, report, side):
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             if report == "monthly-revenue":
                 cur = db.execute(SQLITE_MONTHLY_REVENUE)
-                # The diagnostic count is internal; preserve the public report
+                # The guard counts are internal; preserve the public report
                 # columns, keys, and JSON schema for valid inputs.
-                columns = tuple(i[0] for i in cur.description[:-1])
+                columns = tuple(i[0] for i in cur.description[:-3])
 
                 def checked_rows():
-                    for month, total, invalid in cur:
+                    for month, total, invalid, binary_keys, key_types in cur:
                         if invalid:
                             raise GateError("invalid_monetary_input",
                                             f"{side}: monthly revenue includes nonnumeric SQLite storage types")
+                        if binary_keys > 1 or key_types > 1:
+                            raise GateError("ambiguous_group_key",
+                                            f"{side}: a monthly revenue group combines distinct label values or storage types")
                         yield month, total
 
                 rows = checked_rows()
