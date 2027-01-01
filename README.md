@@ -18,7 +18,7 @@ python -m unittest -v
 - Exit **1**: a keyed row was added, removed or changed. In the demo, November changes **17,000 → 29,000 cents**; December is unchanged. Try the `orders-by-id` report with the generated `changed.sqlite3` fixture to see all three categories.
 - Exit **2**: the gate couldn't verify the result, e.g. a missing view, invalid snapshot, duplicate/null key or resource limit. Treat this as a failed gate, not as proof that results match.
 
-By default, stdout contains full typed result differences. Use `--summary` for success and drift output containing only counts rather than row keys and values. Errors are JSON on stderr. Result schema version is 1; summary output replaces the three detail arrays with a `counts` object.
+By default, stdout contains full typed result differences. Use `--summary` for success and drift output containing only counts rather than row keys and values. Errors are JSON on stderr. In summary mode, underlying SQLite and filesystem exception text is replaced with a side-specific diagnostic and error code, since raw errors can include row values or snapshot paths. Use detailed mode privately for troubleshooting. Result schema version is 1; summary output replaces the three detail arrays with a `counts` object.
 
 ## PostgreSQL: local development only
 
