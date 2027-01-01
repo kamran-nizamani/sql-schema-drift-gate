@@ -1,6 +1,7 @@
 from contextlib import closing
 import json
 import sqlite3
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -8,7 +9,7 @@ import tempfile
 import unittest
 
 from make_demo import create_fixtures
-from schema_drift import typed
+from schema_drift import sqlite_error_kind, typed
 
 
 class CLITests(unittest.TestCase):
@@ -20,20 +21,97 @@ class CLITests(unittest.TestCase):
         create_fixtures(cls.root)
         (cls.root / "bad.sqlite3").write_text("not a database")
         (cls.root / "corrupt.sqlite3").write_bytes(b"SQLite format 3\0" + b"\0" * 1024)
+        # Pass the initial header check so SQLite itself detects the corruption.
+        (cls.root / "malformed.sqlite3").write_bytes(
+            b"SQLite format 3\0" + b"\x10\x00\x01\x01" + b"\0" * 4076
+        )
 
-    def run_gate(self, target, report="monthly-revenue", before="before", extra=()):
-        p = subprocess.run(
+    def gate_process(self, target, report="monthly-revenue", before="before", extra=()):
+        return subprocess.run(
             [sys.executable, str(Path(__file__).with_name("schema_drift.py")),
              "--before", str(self.root / f"{before}.sqlite3"),
              "--after", str(self.root / f"{target}.sqlite3"), "--report", report, *extra],
             text=True, capture_output=True, timeout=10, check=False,
         )
+
+    def run_gate(self, target, report="monthly-revenue", before="before", extra=()):
+        p = self.gate_process(target, report, before, extra)
         return p.returncode, json.loads(p.stderr if p.returncode == 2 else p.stdout)
 
     def test_index_change_is_unchanged(self):
         rc, out = self.run_gate("index")
         self.assertEqual((rc, out["status"]), (0, "unchanged"))
         self.assertEqual((out["changed"], out["missing"], out["new"]), ([], [], []))
+
+    def test_same_file_is_not_a_valid_comparison(self):
+        rc, out = self.run_gate("before", extra=("--summary",))
+        self.assertEqual((rc, out["status"], out["code"]),
+                         (2, "error", "same_snapshot"))
+
+    def test_same_file_aliases_are_not_a_valid_comparison(self):
+        original = self.root / "before.sqlite3"
+        symlink = self.root / "same-symlink.sqlite3"
+        hardlink = self.root / "same-hardlink.sqlite3"
+        for alias, link in ((symlink, symlink.symlink_to), (hardlink, hardlink.hardlink_to)):
+            with self.subTest(alias=alias.name):
+                try:
+                    link(original)
+                except (OSError, NotImplementedError):
+                    self.skipTest("Filesystem does not permit this link type")
+                try:
+                    rc, out = self.run_gate(alias.stem, extra=("--summary",))
+                    self.assertEqual((rc, out["status"], out["code"]),
+                                     (2, "error", "same_snapshot"))
+                finally:
+                    alias.unlink()
+
+    def test_distinct_identical_copy_is_valid(self):
+        shutil.copyfile(self.root / "before.sqlite3", self.root / "identical-copy.sqlite3")
+        rc, out = self.run_gate("identical-copy")
+        self.assertEqual((rc, out["status"]), (0, "unchanged"))
+
+    def test_cyclic_or_dangling_snapshot_paths_are_structured_errors(self):
+        links = {
+            "self-loop": "self-loop.sqlite3",
+            "cycle-a": "cycle-b.sqlite3",
+            "cycle-b": "cycle-a.sqlite3",
+            "dangling": "absent.sqlite3",
+        }
+        created = []
+        try:
+            for name, target in links.items():
+                path = self.root / f"{name}.sqlite3"
+                try:
+                    path.symlink_to(target)
+                except (OSError, NotImplementedError):
+                    self.skipTest("Filesystem does not permit symlink creation")
+                created.append(path)
+            for name in links:
+                for side in ("before", "after"):
+                    with self.subTest(link=name, side=side):
+                        before = name if side == "before" else "before"
+                        after = name if side == "after" else "index"
+                        p = self.gate_process(after, before=before, extra=("--summary",))
+                        self.assertEqual(p.returncode, 2, p.stderr)
+                        self.assertEqual(p.stdout, "")
+                        out = json.loads(p.stderr)
+                        self.assertEqual((out["status"], out["code"]), ("error", "invalid_snapshot"))
+                        self.assertTrue(out["message"].startswith(f"{side}:"))
+        finally:
+            for path in created:
+                path.unlink()
+
+    def test_symlink_to_distinct_snapshot_remains_valid(self):
+        alias = self.root / "index-alias.sqlite3"
+        try:
+            alias.symlink_to("index.sqlite3")
+        except (OSError, NotImplementedError):
+            self.skipTest("Filesystem does not permit symlink creation")
+        try:
+            rc, out = self.run_gate(alias.stem)
+            self.assertEqual((rc, out["status"]), (0, "unchanged"))
+        finally:
+            alias.unlink()
 
     def test_successful_sql_flags_join_fanout(self):
         rc, out = self.run_gate("fanout")
@@ -64,7 +142,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual((rc, out["code"]), (2, "null_key"))
 
     def test_missing_non_sqlite_and_corrupt_are_invalid(self):
-        for target in ("absent", "bad", "corrupt"):
+        for target in ("absent", "bad", "corrupt", "malformed"):
             with self.subTest(target=target):
                 rc, out = self.run_gate(target)
                 self.assertEqual((rc, out["code"]), (2, "invalid_snapshot"))
@@ -105,6 +183,19 @@ class CLITests(unittest.TestCase):
         self.assertTrue({"changed", "missing", "new"}.isdisjoint(out))
         for value in ("17000", "29000", "2026-11"):
             self.assertNotIn(value, json.dumps(out))
+
+    def test_legacy_sqlite_error_without_code(self):
+        for message, expected in (
+            ("file is not a database", "invalid_snapshot"),
+            ("database disk image is malformed", "invalid_snapshot"),
+            ("unable to open database file", "invalid_snapshot"),
+            ("interrupted", "query_timeout"),
+            ("no such table: reporting_sales", "query_failed"),
+        ):
+            with self.subTest(message=message):
+                error = sqlite3.DatabaseError(message)
+                self.assertIsNone(getattr(error, "sqlite_errorcode", None))
+                self.assertEqual(sqlite_error_kind(error), expected)
 
     def test_numeric_and_binary_protocol(self):
         self.assertEqual(typed(2**63 - 1), ("integer", "9223372036854775807"))

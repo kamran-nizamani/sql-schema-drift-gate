@@ -71,7 +71,13 @@ def collect_records(rows, columns, key_columns, side, encode=typed):
 def read_snapshot(path, report, side):
     sql, key_columns = REPORTS[report]
     try:
-        resolved = Path(path).resolve(strict=True)
+        try:
+            resolved = Path(path).resolve(strict=True)
+        except RuntimeError as exc:
+            # Python 3.10–3.12 report symbolic-link loops as RuntimeError;
+            # newer versions raise OSError, handled by the outer branch.
+            # A path-resolution failure is not report drift.
+            raise GateError("invalid_snapshot", f"{side}: cannot resolve snapshot path") from exc
         if not resolved.is_file():
             raise GateError("invalid_snapshot", f"{side}: expected a regular file")
         if any(resolved.with_name(resolved.name + suffix).exists()
@@ -96,16 +102,29 @@ def read_snapshot(path, report, side):
     except OSError as exc:
         raise GateError("invalid_snapshot", f"{side}: {exc}") from exc
     except sqlite3.DatabaseError as exc:
-        number = getattr(exc, "sqlite_errorcode", None)
-        if number is not None and (number & 255) in {
-            sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_CANTOPEN,
-        }:
-            code = "invalid_snapshot"
-        elif number == sqlite3.SQLITE_INTERRUPT:
-            code = "query_timeout"
-        else:
-            code = "query_failed"
-        raise GateError(code, f"{side}: {exc}") from exc
+        raise GateError(sqlite_error_kind(exc), f"{side}: {exc}") from exc
+
+
+def sqlite_error_kind(exc):
+    # Python 3.10 lacks the SQLite exception result-code attributes and
+    # several result-code constants introduced in Python 3.11.
+    number = getattr(exc, "sqlite_errorcode", None)
+    if number is not None:
+        primary = number & 255  # Extended SQLite codes retain the primary low byte.
+        if primary in {sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_CANTOPEN}:
+            return "invalid_snapshot"
+        if primary == sqlite3.SQLITE_INTERRUPT:
+            return "query_timeout"
+    else:
+        # Older Python exposes only SQLite's error string. Match known exact
+        # SQLite messages; unfamiliar errors still fail the gate.
+        message = str(exc)
+        if message in {"file is not a database", "database disk image is malformed",
+                       "unable to open database file"}:
+            return "invalid_snapshot"
+        if message == "interrupted":
+            return "query_timeout"
+    return "query_failed"
 
 
 def pg_reader(socket_dir, port, user):
@@ -181,6 +200,16 @@ def pg_reader(socket_dir, port, user):
 
 
 def compare(before, after, report, reader=read_snapshot):
+    if reader is read_snapshot:
+        # A typo or alias must not turn a migration comparison into a self-check.
+        # samefile checks file identity, including hardlinks and symlinks.
+        try:
+            same_snapshot = Path(before).samefile(after)
+        except OSError:
+            # Preserve the normal side-specific invalid snapshot diagnostics.
+            same_snapshot = False
+        if same_snapshot:
+            raise GateError("same_snapshot", "Provide two distinct SQLite snapshot files")
     columns, left = reader(before, report, "before")
     columns_after, right = reader(after, report, "after")
     if columns != columns_after:
